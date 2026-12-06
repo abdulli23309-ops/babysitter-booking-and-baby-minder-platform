@@ -49,6 +49,14 @@ namespace WebApplication2.DTOs
         public int? SeriesOccurrenceIndex { get; set; }
         public int? SeriesTotalCount { get; set; }
         public decimal? SeriesTotalPayment { get; set; }
+        public string SlotSummary { get; set; }
+        public List<int> SlotIds { get; set; } = new List<int>();
+        public string TimeSummary { get; set; }
+    }
+
+    public class AcceptSelectedInvitationsDto
+    {
+        public List<int> InvitationIds { get; set; } = new List<int>();
     }
 
     public class InvitationOperationResult
@@ -56,6 +64,8 @@ namespace WebApplication2.DTOs
         public bool Success { get; set; }
         public string Message { get; set; }
         public int? JobInvitationId { get; set; }
+        public bool IsConflict { get; set; }
+        public int RejectedCompetingCount { get; set; }
     }
 
     // ------------------------------------------------------------------

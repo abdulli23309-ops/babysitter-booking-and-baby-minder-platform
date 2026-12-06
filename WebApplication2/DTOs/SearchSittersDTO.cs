@@ -15,7 +15,9 @@ namespace WebApplication2.DTOs
         public string StartTime { get; set; }
         public string EndTime { get; set; }
 
-                public List<string> SelectedDays { get; set; }
+        public List<string> SelectedDays { get; set; }
+        public List<string> SelectedDates { get; set; }
+        public List<int> RequestedSlotIds { get; set; }
         public string AvailabilityType { get; set; }
         public bool EnableFallback { get; set; } = false;
 

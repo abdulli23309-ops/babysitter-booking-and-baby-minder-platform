@@ -16,6 +16,42 @@ const DAYS_COL2 = ['Tuesday', 'Thursday', 'Saturday'];
 
 const ALL_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
+const TIME_SLOT_OPTIONS = [
+  { id: 1, label: '08:00–10:00' },
+  { id: 2, label: '11:00–13:00' },
+  { id: 3, label: '14:00–16:00' },
+  { id: 4, label: '17:00–19:00' },
+  { id: 5, label: '20:00–22:00' },
+  { id: 8, label: '23:00–23:59' },
+];
+
+const WEEKDAY_INDEX_TO_NAME = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+function generateMatchingDates(startStr, endStr, daysMap) {
+  if (!startStr || !endStr || !daysMap) return [];
+  const activeNames = new Set(Object.keys(daysMap).filter((k) => daysMap[k]));
+  if (activeNames.size === 0) return [];
+  const start = new Date(`${startStr}T00:00:00`);
+  const end = new Date(`${endStr}T00:00:00`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) return [];
+
+  const dates = [];
+  const cur = new Date(start);
+  let guard = 0;
+  while (cur <= end && guard < 1826) {
+    const dayName = WEEKDAY_INDEX_TO_NAME[cur.getDay()];
+    if (activeNames.has(dayName)) {
+      const y = cur.getFullYear();
+      const m = String(cur.getMonth() + 1).padStart(2, '0');
+      const d = String(cur.getDate()).padStart(2, '0');
+      dates.push(`${y}-${m}-${d}`);
+    }
+    cur.setDate(cur.getDate() + 1);
+    guard += 1;
+  }
+  return dates;
+}
+
 /**
  * Phase 8D — reads the stored booking search.
  *
@@ -74,6 +110,8 @@ const readStoredSearch = () => {
     // fires exactly once per CTA tap.
     autoSearch: stored.autoSearch === true,
     days,
+    selectedDates: Array.isArray(stored.SelectedDates) ? stored.SelectedDates : null,
+    requestedSlotIds: Array.isArray(stored.RequestedSlotIds) ? stored.RequestedSlotIds : [],
   };
 };
 
@@ -111,6 +149,19 @@ export default function SearchBabySitter() {
   });
   const [minRating, setMinRating] = useState(stored?.minRating ?? 4);
   const [favorites, setFavorites] = useState({});
+  const [selectedSlotIds, setSelectedSlotIds] = useState(stored?.requestedSlotIds || []);
+  const [expandedSitterId, setExpandedSitterId] = useState(null);
+  const [selectedBreakdownKeys, setSelectedBreakdownKeys] = useState({});
+
+  const generatedDates = useMemo(() => {
+    if (availabilityType !== 'Repeat Days') return [];
+    return generateMatchingDates(startDate, endDate, selectedDays);
+  }, [availabilityType, startDate, endDate, selectedDays]);
+
+  const activeSelectedDates = useMemo(() => {
+    if (availabilityType !== 'Repeat Days') return startDate ? [startDate] : [];
+    return generatedDates;
+  }, [availabilityType, startDate, generatedDates]);
 
   // Geo-matching: parent location from LocationPointPicker (null = search without location filter)
   const [parentLat, setParentLat] = useState(stored?.lat ?? null);
@@ -220,6 +271,7 @@ export default function SearchBabySitter() {
     const isOneDay = activeAvail === 'One Day';
     const sanitizedEndDate = isOneDay ? activeStartD : (activeEndD || undefined);
     const sanitizedDaysList = isOneDay ? [] : Object.keys(activeDaysObj).filter((d) => activeDaysObj[d]);
+    const activeDatesForPayload = !isOneDay && activeSelectedDates.length > 0 ? activeSelectedDates : undefined;
 
     const payload = {
       City: resolvedCity || activeCity.trim() || undefined,
@@ -230,6 +282,8 @@ export default function SearchBabySitter() {
       StartTime: toTime24(activeStartT),
       EndTime: toTime24(activeEndT),
       SelectedDays: sanitizedDaysList.length > 0 ? sanitizedDaysList : undefined,
+      SelectedDates: activeDatesForPayload,
+      RequestedSlotIds: selectedSlotIds.length > 0 ? selectedSlotIds : undefined,
       MinRating: activeRating > 0 ? activeRating : undefined,
       AvailabilityType: activeAvail || undefined,
     };
@@ -240,6 +294,19 @@ export default function SearchBabySitter() {
         // Filter out deleted/inactive sitters
         const activeOnly = data.filter((s) => !s.IsDeleted && s.IsActive !== false);
         setSitters(activeOnly);
+        // Initialize per-sitter available breakdown selections (all Available periods checked by default)
+        const nextSel = {};
+        activeOnly.forEach((s) => {
+          const sid = s.Sitter_ID ?? s.BabySitter_ID ?? s.id;
+          const map = {};
+          (s.AvailabilityBreakdown || []).forEach((item) => {
+            if (item.Status === 'Available') {
+              map[`${item.Date}|${item.SlotId}`] = true;
+            }
+          });
+          nextSel[sid] = map;
+        });
+        setSelectedBreakdownKeys(nextSel);
         try {
           // Phase 8K: preserve the flow keys the BookingStatus CTA wrote.
           // Write search parameters to lastBookingSearch. Only carry
@@ -255,6 +322,9 @@ export default function SearchBabySitter() {
             StartTime: activeStartT,
             EndTime: activeEndT,
             SelectedDays: sanitizedDaysList,
+            SelectedDates: activeDatesForPayload,
+            RequestedSlotIds: selectedSlotIds.length > 0 ? selectedSlotIds : undefined,
+            MinRating: activeRating,
             AvailabilityType: activeAvail,
             City: resolvedCity,
             Address: resolvedAddress,
@@ -322,6 +392,9 @@ export default function SearchBabySitter() {
         const data = await API.searchSitters({
           City: 'Lahore',
           AvailabilityType: 'Repeat Days',
+          StartDate: todayISO(),
+          EndDate: addDaysISO(todayISO(), 29),
+          SelectedDays: ['Monday', 'Wednesday', 'Friday'],
           MinRating: 4,
           StartTime: '08:00:00',
           EndTime: '17:00:00',
@@ -393,7 +466,7 @@ export default function SearchBabySitter() {
     setFavorites((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const handleSitterClick = (sitter) => {
+  const handleSitterClick = (sitter, customOccurrences = null) => {
     const isOneDay = availabilityType === 'One Day';
     const sanitizedEndDate = isOneDay ? startDate : endDate;
     const daysList = isOneDay ? [] : Object.keys(selectedDays).filter((d) => selectedDays[d]);
@@ -403,9 +476,25 @@ export default function SearchBabySitter() {
     })();
     const targetJobId = storedSearch?.targetJobId || null;
     const isReplacement = Boolean(targetJobId);
+
+    const sitterId = sitter.Sitter_ID ?? sitter.BabySitter_ID ?? sitter.id;
+    let selectedOccurrences = customOccurrences;
+    if (!selectedOccurrences && Array.isArray(sitter.AvailabilityBreakdown)) {
+      const selMap = selectedBreakdownKeys[sitterId] || {};
+      const byDate = {};
+      sitter.AvailabilityBreakdown.forEach((item) => {
+        if (item.Status === 'Available' && selMap[`${item.Date}|${item.SlotId}`]) {
+          if (!byDate[item.Date]) byDate[item.Date] = [];
+          byDate[item.Date].push(item.SlotId);
+        }
+      });
+      selectedOccurrences = Object.keys(byDate).sort().map((d) => ({ Date: d, SlotIds: byDate[d] }));
+    }
+
     navigate('/babysitter-details', {
       state: {
         sitter,
+        selectedOccurrences,
         isReplacement,
         targetJobId,
         searchParams: {
@@ -415,6 +504,8 @@ export default function SearchBabySitter() {
           endTime,
           availabilityType,
           selectedDays: daysList,
+          selectedDates: activeSelectedDates,
+          requestedSlotIds: selectedSlotIds,
           parentLat,
           parentLng,
           resolvedAddress,
@@ -552,6 +643,8 @@ export default function SearchBabySitter() {
                   className={styles.pickerInput}
                   value={endDate}
                   onChange={(e) => setEndDate(e.target.value)}
+                  min={startDate}
+                  max={startDate ? addDaysISO(startDate, MAX_SERIES_SPAN_DAYS - 1) : undefined}
                 />
               </div>
             </div>
@@ -694,6 +787,41 @@ export default function SearchBabySitter() {
             </div>
           </div>
         )}
+
+        {/* Independent Time Periods (optional quick multi-period selection) */}
+        <div className={styles.filterGroup}>
+          <span className={styles.filterLabel}>
+            SPECIFIC PERIODS (OPTIONAL — APPLIES TO ALL SELECTED DATES)
+          </span>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {TIME_SLOT_OPTIONS.map((slot) => {
+              const active = selectedSlotIds.includes(slot.id);
+              return (
+                <button
+                  key={slot.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedSlotIds((prev) =>
+                      prev.includes(slot.id) ? prev.filter((id) => id !== slot.id) : [...prev, slot.id]
+                    );
+                  }}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: 999,
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    border: active ? '1px solid var(--color-primary)' : '1px solid var(--color-border)',
+                    background: active ? 'var(--color-primary)' : 'var(--color-surface)',
+                    color: active ? '#fff' : 'var(--color-text)',
+                  }}
+                >
+                  {slot.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
         {/* Minimum Rating with Golden Stars */}
         <div className={styles.filterGroup}>
@@ -885,6 +1013,7 @@ export default function SearchBabySitter() {
               const reviewsCount = sitter.ReviewsCount ?? ((Number(sitterId) * 17) % 80 + 30);
               const pic = sitter.PictureAddress ?? sitter.profilePicture;
               const isFav = !!favorites[sitterId];
+              const isCommitted = sitter.IsCommitted === true;
               // Geo-matching: show distance when the backend returned it (shortest
               // match among the sitter's availability rows; null = no pin data).
               const distKm =
@@ -892,14 +1021,15 @@ export default function SearchBabySitter() {
                   ? null
                   : Number(sitter.DistanceKm);
 
+              const cardClass = isCommitted
+                ? `${styles.sitterCard} ${styles.committedCard}`
+                : styles.sitterCard;
+
               return (
                 <div
                   key={sitterId}
-                  className={styles.sitterCard}
-                  onClick={() => handleSitterClick(sitter)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && handleSitterClick(sitter)}
+                  className={cardClass}
+                  onClick={isCommitted ? undefined : () => handleSitterClick(sitter)}
                 >
                   {/* Sitter Avatar */}
                   <div className={styles.avatarWrap}>
@@ -928,20 +1058,141 @@ export default function SearchBabySitter() {
                         📍 {distKm.toFixed(1)} km away
                       </span>
                     )}
+                    {sitter.AvailabilitySummary && (
+                      <div style={{ marginTop: 6, fontSize: 12, fontWeight: 700, color: 'var(--color-primary)' }}>
+                        ✓ {sitter.AvailabilitySummary}
+                      </div>
+                    )}
+                    {Array.isArray(sitter.AvailabilityBreakdown) && sitter.AvailabilityBreakdown.length > 0 && (
+                      <div style={{ marginTop: 8 }} onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedSitterId(expandedSitterId === sitterId ? null : sitterId);
+                          }}
+                          style={{
+                            background: 'none',
+                            border: '1px solid var(--color-border)',
+                            borderRadius: 8,
+                            padding: '4px 10px',
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: 'var(--color-primary)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {expandedSitterId === sitterId ? 'Hide Date Breakdown ▲' : 'Inspect Dates & Select ▾'}
+                        </button>
+
+                        {expandedSitterId === sitterId && (() => {
+                          const selMap = selectedBreakdownKeys[sitterId] || {};
+                          const availableSelectedCount = sitter.AvailabilityBreakdown.filter(
+                            (b) => b.Status === 'Available' && selMap[`${b.Date}|${b.SlotId}`]
+                          ).length;
+                          return (
+                            <div
+                              style={{
+                                marginTop: 8,
+                                padding: 10,
+                                borderRadius: 10,
+                                background: 'var(--color-surface-sunken, #f8fafc)',
+                                border: '1px solid var(--color-border)',
+                                maxHeight: 260,
+                                overflowY: 'auto',
+                              }}
+                            >
+                              <div style={{ fontSize: 11, color: 'var(--color-text-muted)', marginBottom: 6 }}>
+                                Select the available date/time periods you want to request ({availableSelectedCount} selected):
+                              </div>
+                              <table style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse' }}>
+                                <thead>
+                                  <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--color-border)' }}>
+                                    <th style={{ padding: '4px 6px' }}>Pick</th>
+                                    <th style={{ padding: '4px 6px' }}>Date</th>
+                                    <th style={{ padding: '4px 6px' }}>Period</th>
+                                    <th style={{ padding: '4px 6px' }}>Status</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {sitter.AvailabilityBreakdown.map((item) => {
+                                    const key = `${item.Date}|${item.SlotId}`;
+                                    const isAvail = item.Status === 'Available';
+                                    const isBooked = item.Status === 'Booked';
+                                    const checked = isAvail && !!selMap[key];
+                                    return (
+                                      <tr key={key} style={{ borderBottom: '1px solid var(--color-border)', opacity: isAvail ? 1 : 0.65 }}>
+                                        <td style={{ padding: '4px 6px' }}>
+                                          <input
+                                            type="checkbox"
+                                            disabled={!isAvail}
+                                            checked={checked}
+                                            onChange={() => {
+                                              setSelectedBreakdownKeys((prev) => ({
+                                                ...prev,
+                                                [sitterId]: {
+                                                  ...(prev[sitterId] || {}),
+                                                  [key]: !checked,
+                                                },
+                                              }));
+                                            }}
+                                          />
+                                        </td>
+                                        <td style={{ padding: '4px 6px', whiteSpace: 'nowrap' }}>{item.Date}</td>
+                                        <td style={{ padding: '4px 6px', whiteSpace: 'nowrap' }}>{item.Label}</td>
+                                        <td style={{ padding: '4px 6px', fontWeight: 700, color: isAvail ? '#15803d' : isBooked ? '#b45309' : '#64748b' }}>
+                                          {item.Status}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                              <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
+                                <button
+                                  type="button"
+                                  disabled={availableSelectedCount === 0}
+                                  onClick={() => handleSitterClick(sitter)}
+                                  style={{
+                                    padding: '6px 14px',
+                                    borderRadius: 999,
+                                    border: 'none',
+                                    background: availableSelectedCount > 0 ? 'var(--color-primary)' : '#cbd5e1',
+                                    color: '#fff',
+                                    fontSize: 12,
+                                    fontWeight: 700,
+                                    cursor: availableSelectedCount > 0 ? 'pointer' : 'not-allowed',
+                                  }}
+                                >
+                                  Request Selected ({availableSelectedCount})
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    )}
+                    {isCommitted && (
+                      <div className={styles.committedMessage}>
+                        Already committed to another family during your selected schedule.
+                      </div>
+                    )}
                   </div>
 
                   {/* Right Column: Heart & Rate Text */}
                   <div className={styles.cardRightCol}>
-                    <button
-                      type="button"
-                      className={`${styles.heartBtn} ${isFav ? styles.heartBtnActive : ''}`}
-                      onClick={(e) => handleToggleFavorite(e, sitterId)}
-                      aria-label={isFav ? 'Remove from favorites' : 'Add to favorites'}
-                    >
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill={isFav ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2">
-                        <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
-                      </svg>
-                    </button>
+                    {!isCommitted && (
+                      <button
+                        type="button"
+                        className={`${styles.heartBtn} ${isFav ? styles.heartBtnActive : ''}`}
+                        onClick={(e) => handleToggleFavorite(e, sitterId)}
+                        aria-label={isFav ? 'Remove from favorites' : 'Add to favorites'}
+                      >
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill={isFav ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2">
+                          <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
+                        </svg>
+                      </button>
+                    )}
                     <span className={styles.rateText}>
                       {rate.toLocaleString()} PKR/hr
                     </span>

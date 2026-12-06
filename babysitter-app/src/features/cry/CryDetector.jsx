@@ -222,10 +222,17 @@ export default function CryDetector({ independent = false, embedded = false }) {
 
     if (independent) {
       try {
-        await deviceReportCry();
-        stopListening();
-        setStatusText('Cry detected and sent to the parent.');
-        addLog('Independent cry incident recorded by the server');
+        const res = await deviceReportCry();
+        setStatusText(
+          res?.reused
+            ? 'Cry still ongoing — alert already active on parent device.'
+            : 'Cry detected and sent to parent — continuing to monitor.',
+        );
+        addLog(
+          res?.reused
+            ? 'Ongoing cry deduplicated by server; monitoring remains active'
+            : 'Independent cry incident recorded; monitoring remains active',
+        );
       } catch (err) {
         const code = err?.status ?? err?.response?.status;
         setStatusText(code === 403
@@ -266,6 +273,9 @@ export default function CryDetector({ independent = false, embedded = false }) {
       // The response's Reused flag tells us the incident was already open, which
       // is what stops a continuously-firing YAMNet model creating an alert storm.
       const data = await API.reportCry(monitorScope.JobId, monitorScope.ChildId);
+      if (monitorScope?.ChildId) {
+        API.triggerCryEscalation(monitorScope.ChildId, monitorScope.JobId, data?.IncidentId).catch(() => {});
+      }
 
       stopListening();
 
@@ -332,6 +342,7 @@ export default function CryDetector({ independent = false, embedded = false }) {
 
   function setupMLAudio(stream) {
     const ctx = new AudioContext({ sampleRate: 16000 });
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     mlCtxRef.current = ctx;
     const source = ctx.createMediaStreamSource(stream);
     const gain = ctx.createGain();
@@ -494,8 +505,17 @@ export default function CryDetector({ independent = false, embedded = false }) {
         str = await navigator.mediaDevices.getUserMedia({ audio: true });
       }
       streamRef.current = str;
+      const micTrack = str.getAudioTracks()[0];
+      if (micTrack) {
+        micTrack.addEventListener('ended', () => {
+          setStatusText('Microphone stream ended unexpectedly. Tap Cry Detection to restart.');
+          addLog('Error: microphone track ended unexpectedly');
+          stopListening();
+        }, { once: true });
+      }
 
       const ctx = new AudioContext();
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
       const source = ctx.createMediaStreamSource(str);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 2048;

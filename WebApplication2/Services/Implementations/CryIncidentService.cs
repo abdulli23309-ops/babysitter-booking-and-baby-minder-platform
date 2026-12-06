@@ -236,7 +236,21 @@ namespace WebApplication2.Services.Implementations
                     "AND Status IN ('Open','Acknowledged') ORDER BY CreatedAt DESC",
                     jobId, childId, sessionId.Value);
                 if (existing != null)
+                {
+                    // Ensure the family escalation exists and is mapped for this active incident
+                    try
+                    {
+                        using (var escalationService = new CryEscalationService(_db, ownsContext: false))
+                        {
+                            escalationService.TriggerCryEscalation(childId, jobId, existing.Id, currentUserId);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Trace.TraceWarning("CryIncidentService: family escalation trigger for reused incident: {0}", ex.Message);
+                    }
                     return ToDto(existing, reused: true);
+                }
 
                 var nowUtc = DateTime.UtcNow;                                  // server authority = T+0
                 var dueAtUtc = nowUtc.AddSeconds(SitterAlertDelaySeconds);     // T+5
@@ -271,6 +285,19 @@ namespace WebApplication2.Services.Implementations
 
                 WriteAudit(incidentId, jobId, childId, "CryIncidentCreated", currentUserId, RoleName(currentRole),
                     "{\"sessionId\":" + sessionId.Value + ",\"stage\":0,\"dueInSeconds\":" + SitterAlertDelaySeconds + "}");
+
+                // PHASE 15 REMEDIATION: Seamlessly bridge actual YAMNet cry incident to 5-stage Family Cry Escalation
+                try
+                {
+                    using (var escalationService = new CryEscalationService(_db, ownsContext: false))
+                    {
+                        escalationService.TriggerCryEscalation(childId, jobId, incidentId, currentUserId);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Trace.TraceError("CryIncidentService: Failed to trigger family cry escalation for incident {0}: {1}", incidentId, ex);
+                }
 
                 return ToDto(ReadIncidentById(incidentId), reused: false);
             }

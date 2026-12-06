@@ -54,6 +54,9 @@ export default function BabySitterDetails() {
   const lastPayloadRef = useRef(null);
 
   const sitter = location.state?.sitter;
+  const selectedOccurrences = Array.isArray(location.state?.selectedOccurrences)
+    ? location.state.selectedOccurrences
+    : null;
 
   // Read locked search from localStorage (saved by SearchBabySitter after a successful search)
   const savedSearch = (() => {
@@ -143,10 +146,11 @@ export default function BabySitterDetails() {
   const [children, setChildren] = useState([]);
   const [selectedChildIds, setSelectedChildIds] = useState([]);
   const [allChildrenSelected, setAllChildrenSelected] = useState(false);
-  // Phase 10.0 — "Today's Required Tasks": ids of the predefined tasks the
-  // parent wants the babysitter to perform during this booking. Optional —
-  // zero tasks is a valid, submittable state.
-  const [selectedTasks, setSelectedTasks] = useState([]);
+  // Phase 2A — Per-child task allocation: map of { [childId]: string[] }.
+  // Preserved across child selection toggles so switching/re-selecting children
+  // never loses task selections.
+  const [childTasksMap, setChildTasksMap] = useState({});
+  const [activeChildTaskId, setActiveChildTaskId] = useState(null);
   const [requesting, setRequesting] = useState(false);
 
   // Safe defaults when parent opens details without searching
@@ -167,7 +171,12 @@ export default function BabySitterDetails() {
   const [endDate] = useState(() => ls?.EndDate || ls?.StartDate || '');
   const [selectedDays] = useState(() => {
     const raw = ls?.SelectedDays ?? [];
-    return raw.map(d => toDayKey(d)).filter(Boolean);
+    const arr = Array.isArray(raw)
+      ? raw
+      : typeof raw === 'object' && raw !== null
+      ? Object.keys(raw).filter(k => Boolean(raw[k]))
+      : [];
+    return arr.map(d => toDayKey(d)).filter(Boolean);
   });
   const [scheduleError, setScheduleError] = useState('');
   const [seriesUnavailable, setSeriesUnavailable] = useState(false);
@@ -176,7 +185,11 @@ export default function BabySitterDetails() {
   const finalEnd = ls.EndDate || finalStart;
   const finalStartTime = ls.StartTime || '09:00 AM';
   const finalEndTime = ls.EndTime || '05:00 PM';
-  const finalDays = ls.SelectedDays || [];
+  const finalDays = Array.isArray(ls?.SelectedDays)
+    ? ls.SelectedDays
+    : typeof ls?.SelectedDays === 'object' && ls?.SelectedDays !== null
+    ? Object.keys(ls.SelectedDays).filter(k => Boolean(ls.SelectedDays[k]))
+    : [];
   const finalAvailType = ls.AvailabilityType || 'One Day';
   const finalAddress = ls.Address || ls.City || 'Not set';
   const finalLat = ls.Latitude || null;
@@ -192,7 +205,9 @@ export default function BabySitterDetails() {
         if (!ignore && Array.isArray(data)) {
           setChildren(data);
           if (data.length > 0) {
-            setSelectedChildIds([data[0].Child_ID ?? data[0].id]);
+            // Do NOT auto-select first child - selectedChildIds stays for
+            // explicit invitation selection and multi-child pairing only.
+            // Parents should explicitly select children for booking.
           }
         }
       } catch {
@@ -234,8 +249,17 @@ export default function BabySitterDetails() {
     `${name} is a dedicated and certified childcare specialist with over ${exp} years of hands-on experience in infant care, toddler nutrition, and developmental activities. Trained in pediatric first-aid and CPR.`;
   const phone = sitter.Phone || sitter.PhoneNumber;
 
-  // Phase 10.0 — resolved labels for the booking summary row.
-  const summaryTasks = resolveAssignedTasks(selectedTasks);
+  // Phase 2A — derived active booking children & union summary tasks
+  const activeBookingChildren = allChildrenSelected
+    ? children
+    : children.filter((c) => selectedChildIds.includes(c.Child_ID ?? c.id));
+  const currentActiveCid =
+    activeChildTaskId && activeBookingChildren.some((c) => (c.Child_ID ?? c.id) === activeChildTaskId)
+      ? activeChildTaskId
+      : (activeBookingChildren[0]?.Child_ID ?? activeBookingChildren[0]?.id ?? null);
+  const summaryTasks = resolveAssignedTasks(
+    activeBookingChildren.flatMap((c) => childTasksMap[c.Child_ID ?? c.id] || [])
+  );
 
   const handleHireClick = () => {
     if (children.length === 0) {
@@ -247,21 +271,26 @@ export default function BabySitterDetails() {
   };
 
   const toggleChildSelection = (cid) => {
-    // Phase 10.0 — tasks belong to the booking's child context. Any change to
-    // the selected child(ren) clears them so a task chosen for one child is
-    // never silently submitted for another.
-    setSelectedTasks([]);
+    // Phase 2A — preserve childTasksMap across toggles so switching or
+    // re-selecting a child restores their previous task selections.
+    setChildTasksMap((prev) => (prev[cid] ? prev : { ...prev, [cid]: [] }));
+
     // Clicking a child while "All" is on deselects All and picks this one.
     if (allChildrenSelected) {
       setAllChildrenSelected(false);
       setSelectedChildIds([cid]);
+      setActiveChildTaskId(cid);
       return;
     }
 
     const already = selectedChildIds.includes(cid);
 
     if (already) {
-      setSelectedChildIds(selectedChildIds.filter((id) => id !== cid));
+      const next = selectedChildIds.filter((id) => id !== cid);
+      setSelectedChildIds(next);
+      if (activeChildTaskId === cid) {
+        setActiveChildTaskId(next[0] ?? null);
+      }
       return;
     }
 
@@ -275,6 +304,9 @@ export default function BabySitterDetails() {
     }
 
     setSelectedChildIds([...selectedChildIds, cid]);
+    if (!activeChildTaskId) {
+      setActiveChildTaskId(cid);
+    }
   };
 
   const handleConfirmBooking = async () => {
@@ -293,7 +325,7 @@ export default function BabySitterDetails() {
       // gate — the 30-day window is a DEFAULT, not a limit.
       // Phase C: validate with the shared helper that mirrors JobService's
       // CURRENT server rules and messages in the same order (weekday set →
-      // zero matches → 6000-occurrence cap → 365-day span gate). The backend
+      // zero matches → 6000-occurrence cap → 1,000-day span gate). The backend
       // still has the final say; this only stops a doomed request early with
       // the exact text the server would return (explicit rejection, never
       // silent truncation).
@@ -350,6 +382,15 @@ export default function BabySitterDetails() {
 
       const isMulti = finalChildIds.length > 1;
 
+      const childTasksPayload = finalChildIds.map((cid) => ({
+        ChildId: cid,
+        Tasks: normalizeTaskIds(childTasksMap[cid] || []),
+      }));
+
+      const flatAssignedTasks = normalizeTaskIds(
+        childTasksPayload.flatMap((ct) => ct.Tasks)
+      );
+
       // Matches backend CreateJobDto (POST /api/parent/create-job)
       // Pulls from lockedSearch (inherited from Find a Sitter)
       const payload = {
@@ -367,9 +408,10 @@ export default function BabySitterDetails() {
         EndDate: availabilityType === 'Repeat Days' ? endDate : startDate,
         AvailabilityType: availabilityType === 'Repeat Days' ? 'Repeat Days' : 'Single Day',
         SelectedDays: availabilityType === 'Repeat Days' ? selectedDays : [],
-        // Phase 10.0 — the chosen "Today's Required Tasks" travel with the
-        // existing booking payload (validated again on the server).
-        AssignedTasks: normalizeTaskIds(selectedTasks),
+        SelectedOccurrences: selectedOccurrences && selectedOccurrences.length > 0 ? selectedOccurrences : undefined,
+        // Phase 2A — authoritative per-child task allocation + compatibility mirror
+        ChildTasks: childTasksPayload,
+        AssignedTasks: flatAssignedTasks,
         // Phase 1A — idempotency key (see clientRequestIdRef above).
         ClientRequestId: (clientRequestIdRef.current ??= (
           typeof crypto !== 'undefined' && crypto.randomUUID
@@ -397,7 +439,9 @@ export default function BabySitterDetails() {
       // the modal as well as the toast, verbatim. A 503 with PreferSingleDay
       // means the server's dbo.JobSeries schema is absent; surface a friendly
       // message and offer a single-day conversion instead of a raw error.
-      if (err?.response?.status === 503 && err?.response?.data?.PreferSingleDay === true) {
+      const status = err?.status ?? err?.response?.status;
+      const data = err?.data ?? err?.response?.data;
+      if (status === 503 && (data?.PreferSingleDay === true || data?.preferSingleDay === true)) {
         setSeriesUnavailable(true);
         setScheduleError(
           "Recurring bookings are temporarily unavailable. Please book a single day instead."
@@ -408,8 +452,10 @@ export default function BabySitterDetails() {
         );
         return;
       }
-      setScheduleError(err?.message || `Booking request failed for ${name}.`);
-      showToast?.(err?.message || `Booking request failed for ${name}.`, { type: 'warning' });
+      const rawMsg = err?.message || `Booking request failed for ${name}.`;
+      const errMsg = typeof rawMsg === 'string' ? rawMsg : JSON.stringify(rawMsg);
+      setScheduleError(errMsg);
+      showToast?.(errMsg, { type: 'warning' });
     } finally {
       setRequesting(false);
     }
@@ -558,15 +604,23 @@ export default function BabySitterDetails() {
             <button
               type="button"
               onClick={() => {
-                // Phase 10.0 — the child context changes here too, so the
-                // task selection resets with it.
-                setSelectedTasks([]);
                 if (allChildrenSelected) {
                   setAllChildrenSelected(false);
                   setSelectedChildIds([]);
+                  setActiveChildTaskId(null);
                 } else {
                   setAllChildrenSelected(true);
                   setSelectedChildIds([]);   // clear any partial selection
+                  setChildTasksMap((prev) => {
+                    const next = { ...prev };
+                    children.forEach((c) => {
+                      const cid = c.Child_ID ?? c.id;
+                      if (cid && !next[cid]) next[cid] = [];
+                    });
+                    return next;
+                  });
+                  const firstCid = children[0]?.Child_ID ?? children[0]?.id ?? null;
+                  setActiveChildTaskId(firstCid);
                 }
               }}
               style={{
@@ -624,11 +678,57 @@ export default function BabySitterDetails() {
               Disabled until a child is selected so tasks never belong to an
               ambiguous booking, and disabled while a request is in flight. */}
           {!isReplacement && (
-            <AssignedTaskSelector
-              selectedTasks={selectedTasks}
-              onChange={setSelectedTasks}
-              disabled={requesting || !(allChildrenSelected || selectedChildIds.length > 0)}
-            />
+            <div>
+              {activeBookingChildren.length > 1 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '10px' }}>
+                  {activeBookingChildren.map((child) => {
+                    const cid = child.Child_ID ?? child.id;
+                    const count = (childTasksMap[cid] || []).length;
+                    const isActive = cid === currentActiveCid;
+                    return (
+                      <button
+                        key={cid}
+                        type="button"
+                        onClick={() => setActiveChildTaskId(cid)}
+                        style={{
+                          padding: '7px 12px',
+                          borderRadius: '999px',
+                          border: isActive ? '2px solid #E8622A' : '1px solid #CBD5E1',
+                          background: isActive ? '#FFF1E7' : '#FFFFFF',
+                          color: isActive ? '#E8622A' : '#334155',
+                          fontWeight: 700,
+                          fontSize: '13px',
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                        }}
+                      >
+                        <span>🧸 {child.ChildName ?? child.name ?? 'Child'}</span>
+                        {count > 0 && (
+                          <span style={{
+                            background: '#E8622A',
+                            color: '#FFFFFF',
+                            borderRadius: '999px',
+                            padding: '1px 7px',
+                            fontSize: '11px',
+                            fontWeight: 800,
+                          }}>{count}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <AssignedTaskSelector
+                selectedTasks={currentActiveCid ? (childTasksMap[currentActiveCid] || []) : []}
+                onChange={(tasks) => {
+                  if (!currentActiveCid) return;
+                  setChildTasksMap((prev) => ({ ...prev, [currentActiveCid]: tasks }));
+                }}
+                disabled={requesting || activeBookingChildren.length === 0}
+              />
+            </div>
           )}
           {/* Step 2 is ALWAYS read-only (Phase 8L): the parent already chose this
               schedule in the search filters (lockedSearch / lastBookingSearch).
@@ -695,13 +795,39 @@ export default function BabySitterDetails() {
                 </div>
               )}
 
-              {/* Surface the "creates N bookings" figure that the old editable
-                  form computed, so the read-only view loses no information. */}
-              {finalAvailType === 'Repeat Days' && finalDays.length > 0 && finalStart && finalEnd && (
-                <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>
-                  🔁 Creates {countSelectedWeekdays(finalStart, finalEnd, finalDays)}{' '}
-                  bookings ({finalDays.join(', ')}) between {finalStart} and {finalEnd}
-                </p>
+              {selectedOccurrences && selectedOccurrences.length > 0 ? (() => {
+                const breakdown = Array.isArray(sitter?.AvailabilityBreakdown) ? sitter.AvailabilityBreakdown : [];
+                const totalSelectedPeriods = selectedOccurrences.reduce((sum, o) => sum + (o.SlotIds?.length || 0), 0);
+                const bookedCount = breakdown.filter((b) => b.Status === 'Booked').length;
+                const availCount = breakdown.filter((b) => b.Status === 'Available').length;
+                const unselectedAvailCount = Math.max(0, availCount - totalSelectedPeriods);
+                return (
+                  <div style={{ fontSize: 13, padding: '8px 10px', borderRadius: 10, background: 'var(--color-surface-sunken, #f8fafc)', border: '1px solid var(--color-border)' }}>
+                    <div style={{ fontWeight: 700, color: 'var(--color-text-strong)' }}>
+                      Partial Allocation Summary
+                    </div>
+                    <div style={{ color: 'var(--color-text)', marginTop: 4 }}>
+                      ✓ Requesting <strong>{selectedOccurrences.length}</strong> date(s) ({totalSelectedPeriods} period(s)) from {name}
+                    </div>
+                    {unselectedAvailCount > 0 && (
+                      <div style={{ color: 'var(--color-text-muted)', marginTop: 2 }}>
+                        • {unselectedAvailCount} available period(s) left unselected
+                      </div>
+                    )}
+                    {bookedCount > 0 && (
+                      <div style={{ color: '#b45309', marginTop: 2 }}>
+                        • {bookedCount} period(s) already booked (you can choose another sitter for those dates)
+                      </div>
+                    )}
+                  </div>
+                );
+              })() : (
+                finalAvailType === 'Repeat Days' && finalDays.length > 0 && finalStart && finalEnd && (
+                  <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>
+                    🔁 Creates {countSelectedWeekdays(finalStart, finalEnd, finalDays)}{' '}
+                    bookings ({finalDays.join(', ')}) between {finalStart} and {finalEnd}
+                  </p>
+                )
               )}
 
               {scheduleError && (
@@ -742,8 +868,10 @@ export default function BabySitterDetails() {
                         setShowChildModal(false);
                         navigate('/my-jobs');
                       } catch (err) {
-                        setScheduleError(err?.message || 'Booking request failed.');
-                        showToast?.(err?.message || 'Booking request failed.', { type: 'warning' });
+                        const rawMsg = err?.message || 'Booking request failed.';
+                        const errMsg = typeof rawMsg === 'string' ? rawMsg : JSON.stringify(rawMsg);
+                        setScheduleError(errMsg);
+                        showToast?.(errMsg, { type: 'warning' });
                         setRequesting(false);
                       }
                     }}

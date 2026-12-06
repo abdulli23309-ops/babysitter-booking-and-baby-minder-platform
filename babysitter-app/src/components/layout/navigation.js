@@ -16,6 +16,8 @@ const ROUTE_TITLES = {
   '/create-account': 'Create Account',
 
   '/parent-dashboard': 'Parent Dashboard',
+  '/family': 'Family & Guardians',
+  '/family-management': 'Family & Guardians',
   '/main-screen': 'Main Screen',
   '/search-babysitter': 'Find a Sitter',
   '/my-jobs': 'My Bookings',
@@ -26,8 +28,8 @@ const ROUTE_TITLES = {
   '/parent-profile': 'My Profile',
   '/parent-active-job': 'Active Session',
   '/parent-upcoming-job': 'Upcoming Booking',
-  '/baby-monitoring': 'Baby Monitor',
-  '/independent-monitoring': 'Independent Monitoring',
+  '/baby-monitoring': 'Baby Monitoring',
+  '/independent-monitoring': 'Baby Monitoring',
   '/cry-alert': 'Cry Alert',
   '/child-cry-alert': 'Cry Alert',
   '/parent-notifications': 'Notifications',
@@ -88,8 +90,7 @@ const PARENT_ITEMS = [
   { id: 'search-babysitter', icon: 'search', label: 'Find a Sitter', route: '/search-babysitter' },
   { id: 'my-jobs', icon: 'briefcase', label: 'My Bookings', route: '/my-jobs' },
   { id: 'child-profile', icon: 'child', label: 'Children Profiles', route: '/child-profile' },
-  { id: 'baby-monitoring', icon: 'camera', label: 'Baby Monitor', route: '/baby-monitoring' },
-  { id: 'independent-monitoring', icon: 'camera', label: 'Monitor Device Setup', route: '/independent-monitoring' },
+  { id: 'baby-monitoring', icon: 'camera', label: 'Baby Monitoring', route: '/baby-monitoring' },
   /* The 'Cry Detector' entry was REMOVED from the parent menu. Cry detection
      runs on the monitor device (Phone 2) and the server rejects a cry report
      from any account bearer, so a menu link here would only ever open a screen

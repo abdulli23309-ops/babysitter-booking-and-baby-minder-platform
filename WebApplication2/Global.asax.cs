@@ -9,10 +9,18 @@ namespace WebApplication2
 {
     public class WebApiApplication : System.Web.HttpApplication
     {
+        private static WebApplication2.Infrastructure.FamilyEscalationScheduler _escalationScheduler;
+
         protected void Application_Start()
         {
             GlobalConfiguration.Configure(WebApiConfig.Register);
             SwaggerConfig.Register();
+            _escalationScheduler = new WebApplication2.Infrastructure.FamilyEscalationScheduler();
+        }
+
+        protected void Application_End()
+        {
+            _escalationScheduler?.Stop(true);
         }
         protected void Application_BeginRequest()
         {

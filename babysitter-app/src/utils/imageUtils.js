@@ -14,9 +14,11 @@ export function getAvatarUrl(pic, defaultType = 'Parents') {
   // Normalize Windows path backslashes: e.g. "Parents\pic.jpg" -> "Parents/pic.jpg"
   const clean = pic.replace(/\\/g, '/').replace(/^\/+/, '');
 
-  const parts = clean.split('/');
-  if (parts.length === 2) {
-    const [type, filename] = parts;
+  // Collapse any accidental duplicate folder prefix (e.g. "Sitters/Sitters/default_sitter.jpg")
+  const parts = clean.split('/').filter(Boolean);
+  if (parts.length >= 2) {
+    const type = parts[parts.length - 2];
+    const filename = parts[parts.length - 1];
     return `/api/images/${type}/${filename}`;
   }
 

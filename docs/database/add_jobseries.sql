@@ -9,6 +9,18 @@
 --   [BabySitterBooking and BabyMinder] only when deployment is authorized.
 -- Rollback: docs/database/rollback_jobseries.sql (defensive, guarded).
 -- ============================================================================
+-- Target database context guard (pre-deployment precaution)
+USE [BabySitterBooking and BabyMinder];
+GO
+
+-- Prevent accidental execution in unintended databases
+IF DB_NAME() <> N'BabySitterBooking and BabyMinder'
+BEGIN
+    RAISERROR(N'add_jobseries.sql: Refusing to execute outside [BabySitterBooking and BabyMinder]. Current DB: %s', 16, 1, DB_NAME());
+    SET NOEXEC ON;
+END
+GO
+
 SET QUOTED_IDENTIFIER ON;  -- required: filtered indexes
 SET ANSI_NULLS ON;
 GO

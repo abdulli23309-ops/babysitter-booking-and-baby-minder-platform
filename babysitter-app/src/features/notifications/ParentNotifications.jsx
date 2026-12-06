@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import ParentBottomNav from '../../components/layout/ParentBottomNav';
 import BackButton from '../../components/ui/BackButton';
@@ -44,18 +44,22 @@ export default function ParentNotifications() {
   const [notifications, setNotifications] = useState([]);
 
   const [activeCry, setActiveCry] = useState(null);
+  const notifPollingInFlightRef = useRef(false);
 
   useEffect(() => {
     let ignore = false;
     async function load() {
-      if (!userId) return;
+      if (!userId || notifPollingInFlightRef.current) return;
+      notifPollingInFlightRef.current = true;
       try {
         const data = await API.getNotifications(userId, 'Parent');
-        if (!ignore && Array.isArray(data) && data.length > 0) {
+        if (!ignore && Array.isArray(data)) {
           const mapped = data.map((n, idx) => {
             const id = n.Notification_ID ?? n.NotificationId ?? n.id ?? `pnotif-${idx}`;
             const title = n.Title ?? n.title ?? 'Platform Alert';
-            const body = n.Message ?? n.message ?? n.text ?? '';
+            const rawBody = n.Message ?? n.message ?? n.text ?? '';
+            // F-05 defense-in-depth: strip any legacy correlation tag so user-facing text is clean
+            const body = String(rawBody).replace(/\s*\[Alert:[a-fA-F0-9\-]+\]/gi, '').trim();
             const time = n.CreatedAt
               ? new Date(n.CreatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
               : 'Recent';
@@ -81,12 +85,19 @@ export default function ParentNotifications() {
         }
       } catch {
         // silent fallback
+      } finally {
+        notifPollingInFlightRef.current = false;
       }
     }
 
     load();
+    const interval = setInterval(() => {
+      if (document.hidden) return;
+      load();
+    }, 5000);
     return () => {
       ignore = true;
+      clearInterval(interval);
     };
   }, [userId]);
 
@@ -263,7 +274,24 @@ export default function ParentNotifications() {
 
                 <p className={styles.cardMessage}>{item.message}</p>
 
-                <div className={styles.cardActionsEnd}>
+                <div className={styles.cardActionsEnd} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {(item.rawType === 'RequestNotSelected' || item.type === 'RequestNotSelected') && (
+                    <button
+                      type="button"
+                      className={styles.btnOutlineOrange}
+                      style={{ background: 'var(--color-primary)', color: '#fff', borderColor: 'var(--color-primary)' }}
+                      onClick={() => {
+                        try {
+                          const raw = JSON.parse(localStorage.getItem('lastBookingSearch') || 'null') || {};
+                          raw.autoSearch = true;
+                          localStorage.setItem('lastBookingSearch', JSON.stringify(raw));
+                        } catch { /* ignore */ }
+                        navigate('/search-babysitter');
+                      }}
+                    >
+                      Continue Search
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={styles.btnOutlineOrange}

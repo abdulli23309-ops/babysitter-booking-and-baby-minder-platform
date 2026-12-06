@@ -46,7 +46,7 @@ import UpcomingJobDetails from '../features/babysitter/UpcomingJobDetails';
 import BabyMonitoringScreen from '../features/parent/BabyMonitoringScreen';
 import ChildCryAlertScreen from '../features/parent/ChildCryAlertScreen';
 import SupportScreen from '../features/support/SupportScreen';
-import PhonePairingConcept from '../features/parent/PhonePairingConcept';
+import FamilyManagementScreen from '../features/parent/FamilyManagementScreen';
 import MonitorDeviceScreen from './MonitorDeviceScreen';
 import MonitorDeviceRoute from './MonitorDeviceRoute';
 
@@ -81,11 +81,13 @@ function App() {
 
               {/* ---- Parent-protected routes ---- */}
               <Route path="/parent-dashboard" element={<ProtectedRoute allowedRoles={['parent']}><ParentDashboard /></ProtectedRoute>} />
+              <Route path="/family" element={<ProtectedRoute allowedRoles={['parent']}><FamilyManagementScreen /></ProtectedRoute>} />
+              <Route path="/family-management" element={<Navigate to="/family" replace />} />
               {/* PHASE 13: the parent view of independent monitoring. The earlier
                   /phone-pairing-concept prototype path is kept as a redirect so
                   no link or bookmark becomes a dead route. */}
-              <Route path="/phone-pairing-concept" element={<Navigate to="/independent-monitoring" replace />} />
-              <Route path="/independent-monitoring" element={<ProtectedRoute allowedRoles={['parent']}><PhonePairingConcept /></ProtectedRoute>} />
+              <Route path="/phone-pairing-concept" element={<Navigate to="/baby-monitoring" replace />} />
+              <Route path="/independent-monitoring" element={<Navigate to="/baby-monitoring" replace />} />
               <Route path="/main-screen" element={<ProtectedRoute allowedRoles={['parent']}><MainScreen /></ProtectedRoute>} />
               <Route path="/set-child-profile" element={<ProtectedRoute allowedRoles={['parent']}><SetChildProfile /></ProtectedRoute>} />
               <Route path="/babysitter-details" element={<ProtectedRoute allowedRoles={['parent']}><BabySitterDetails /></ProtectedRoute>} />

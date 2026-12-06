@@ -13,8 +13,9 @@ namespace WebApplication2.Infrastructure
             var identity = GetIdentity();
             if (identity == null) return 0;
             var claim = identity.FindFirst(ClaimTypes.NameIdentifier);
-            if (claim == null) return 0;
-            return int.Parse(claim.Value);
+            if (claim == null || string.IsNullOrWhiteSpace(claim.Value)) return 0;
+            if (!int.TryParse(claim.Value, out int userId) || userId <= 0) return 0;
+            return userId;
         }
 
         public static string GetRole()

@@ -22,12 +22,14 @@ namespace WebApplication2.Services.Implementations
         private readonly bool _ownsContext;
         private readonly INotificationService _notificationService;
         private readonly IJobSeriesRepository _seriesRepo;
+        private readonly IBookingConsistency _consistency;
+        private readonly IAvailabilityEvaluator _evaluator;
 
-        public JobService() : this(new BabySitterBooking_and_BabyMinderEntities(), ownsContext: true, notificationService: null)
+        public JobService() : this(new BabySitterBooking_and_BabyMinderEntities(), ownsContext: true, notificationService: null, consistency: null, evaluator: null)
         {
         }
 
-        public JobService(BabySitterBooking_and_BabyMinderEntities db, bool ownsContext = false, INotificationService notificationService = null)
+        public JobService(BabySitterBooking_and_BabyMinderEntities db, bool ownsContext = false, INotificationService notificationService = null, IBookingConsistency consistency = null, IAvailabilityEvaluator evaluator = null)
         {
             _db = db ?? throw new ArgumentNullException(nameof(db));
             _ownsContext = ownsContext;
@@ -35,6 +37,8 @@ namespace WebApplication2.Services.Implementations
             // Phase 1A: shares the SAME context so JobSeries writes enlist in the
             // caller's transaction (the repository never opens its own context).
             _seriesRepo = new JobSeriesRepository(_db);
+            _evaluator = evaluator ?? new AvailabilityEvaluator(_db, ownsContext: false);
+            _consistency = consistency ?? new BookingConsistencyHelper(_db, _evaluator);
         }
 
         /// <summary>
@@ -73,40 +77,59 @@ namespace WebApplication2.Services.Implementations
         }
 
         /// <summary>
-        /// Expands a parent's recurring booking into a concrete list of
-        /// dates. Mirrors the day-matching logic in MatchingService so
-        /// the series respects the exact same SelectedDays semantics.
-        /// Accepts either full weekday names ('Monday') or 3-letter
-        /// abbreviations ('Mon'), case-insensitive.
+        /// <summary>
+        /// Revalidates availability for every occurrence in a recurring series before
+        /// any materialization occurs. Delegates to IBookingConsistency/IAvailabilityEvaluator.
         /// </summary>
-        private List<DateTime> ExpandSeriesDates(
-            DateTime startDate,
-            DateTime endDate,
-            List<string> selectedDays)
+        private void ValidateSeriesAvailability(
+            CreateJobDto dto, Babysitter sitter, DateTime seriesStart, DateTime seriesEnd,
+            HashSet<DayOfWeek> wantedDays, TimeSpan startTime, TimeSpan endTime, List<int> requiredSlotIds)
         {
-            var result = new List<DateTime>();
-            if (selectedDays == null || selectedDays.Count == 0)
-                return result;
-
-            // Guard: don't allow an unbounded loop (e.g. Year 2100).
-            if ((endDate - startDate).TotalDays > 365)
-                endDate = startDate.AddDays(365);
-
-            var wanted = new HashSet<string>(
-                selectedDays.Select(d => (d ?? "").Trim()),
-                StringComparer.OrdinalIgnoreCase);
-
-            for (var d = startDate.Date; d <= endDate.Date; d = d.AddDays(1))
+            var dates = new List<DateTime>();
+            for (var d = seriesStart; d <= seriesEnd; d = d.AddDays(1))
             {
-                string full = d.DayOfWeek.ToString();   // 'Monday'
-                string short3 = d.ToString("ddd");      // 'Mon'
-                if (wanted.Contains(full) || wanted.Contains(short3))
-                    result.Add(d);
+                if (wantedDays.Contains(d.DayOfWeek))
+                {
+                    dates.Add(d);
+                }
             }
-            return result;
+
+            _consistency.ValidateSeriesAvailability(
+                sitter.Sitter_ID,
+                seriesStart,
+                seriesEnd,
+                dates,
+                startTime,
+                endTime,
+                requiredSlotIds,
+                dto.City);
         }
 
         /// <summary>
+        /// Acquires an exclusive application lock for a sitter's booking, scoped to the current
+        /// transaction. Uses sp_getapplock with LockOwner = 'Transaction'.
+        /// </summary>
+        private int AcquireSitterBookingLock(int sitterId)
+        {
+            return _consistency.AcquireSitterBookingLock(sitterId);
+        }
+
+        /// <summary>
+        /// Validates availability for a single-day booking. Delegates to IBookingConsistency/IAvailabilityEvaluator.
+        /// </summary>
+        private void ValidateSingleDayAvailability(
+            CreateJobDto dto, Babysitter sitter, DateTime seriesStart,
+            TimeSpan startTime, TimeSpan endTime, List<int> requiredSlotIds)
+        {
+            _consistency.ValidateSingleDayAvailability(
+                sitter.Sitter_ID,
+                seriesStart,
+                startTime,
+                endTime,
+                requiredSlotIds,
+                dto.City);
+        }
+
         /// Phase 8c — total Payment across COMPLETED days in a series.
         ///
         /// The context is passed in rather than using the injected _db, because
@@ -134,21 +157,164 @@ namespace WebApplication2.Services.Implementations
         }
 
         /// <summary>
-        /// Phase 10.0 — persists the parent's task allocation onto a job row.
+        /// Phase 10.0 / 2A — persists the parent's serialized task allocation onto a job row.
         /// AssignedTasks lives on Job but outside the frozen EDMX, so it is
         /// written via raw SQL (same audited pattern as Latitude/Longitude).
-        /// An empty allocation stores NULL so legacy and zero-task bookings
-        /// share the same "no tasks" representation.
+        /// NULL represents zero tasks or historical bookings.
         /// </summary>
-        private void PersistAssignedTasks(int jobId, List<string> assignedTasks)
+        private void PersistAssignedTasksJson(int jobId, string tasksJson)
         {
-            object storedValue = (assignedTasks != null && assignedTasks.Count > 0)
-                ? (object)Newtonsoft.Json.JsonConvert.SerializeObject(assignedTasks)
+            object storedValue = !string.IsNullOrWhiteSpace(tasksJson)
+                ? (object)tasksJson
                 : DBNull.Value;
 
             _db.Database.ExecuteSqlCommand(
                 "UPDATE Job SET AssignedTasks = @p0 WHERE Job_ID = @p1",
                 storedValue, jobId);
+        }
+
+        // ========================================================================
+        // Phase 2B — Active-job task management (parent adds/removes tasks per child)
+        // ========================================================================
+
+        public JobDetailsResultDto GetJobTasks(int jobId, int parentId)
+        {
+            if (jobId <= 0) throw new ArgumentException("Job ID must be a positive integer.");
+            if (parentId <= 0) throw new ArgumentException("Parent ID must be a positive integer.");
+
+            ExpireStaleJobs();
+
+            var j = _db.Jobs.FirstOrDefault(x => x.Job_ID == jobId && !x.IsDeleted);
+            if (j == null) return null;
+
+            if (j.Parent_ID != parentId)
+                throw new UnauthorizedAccessException("Access denied: you do not own this job.");
+
+            return GetJobDetails(jobId);
+        }
+
+        public JobDetailsResultDto UpdateChildTasks(int jobId, int parentId, int childId, IEnumerable<string> requestedTasks)
+        {
+            if (jobId <= 0) throw new ArgumentException("Job ID must be a positive integer.");
+            if (parentId <= 0) throw new ArgumentException("Parent ID must be a positive integer.");
+            if (childId <= 0) throw new ArgumentException("Child ID must be a positive integer.");
+
+            ExpireStaleJobs();
+
+            var j = _db.Jobs.FirstOrDefault(x => x.Job_ID == jobId && !x.IsDeleted);
+            if (j == null) throw new KeyNotFoundException("Job not found.");
+
+            if (j.Parent_ID != parentId)
+                throw new UnauthorizedAccessException("Access denied: you do not own this job.");
+
+            string status = j.Status ?? string.Empty;
+            if (!string.Equals(status, "In Progress", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Tasks can only be modified while the session is In Progress.");
+
+            var jobChildren = GetJobChildren(jobId);
+            if (!jobChildren.Any(c => c.Child_ID == childId))
+                throw new ArgumentException($"Child ID {childId} does not belong to this booking.");
+
+            var normalizedTasks = AssignedTaskCatalog.Normalize(requestedTasks);
+
+            var assignedTasksRaw = _db.Database.SqlQuery<string>(
+                "SELECT AssignedTasks FROM Job WHERE Job_ID = @p0", jobId).FirstOrDefault();
+            var taskResult = AssignedTaskCatalog.DeserializeSmart(assignedTasksRaw);
+
+            var validChildIds = new HashSet<int>(jobChildren.Select(c => c.Child_ID));
+
+            List<ChildTaskAssignmentDto> childTasks;
+
+            if (taskResult.TaskAllocationVersion == 2 && taskResult.ChildTasks != null)
+            {
+                childTasks = taskResult.ChildTasks
+                    .Select(ct => new ChildTaskAssignmentDto
+                    {
+                        ChildId = ct.ChildId,
+                        Tasks = ct.Tasks != null ? new List<string>(ct.Tasks) : new List<string>()
+                    })
+                    .ToList();
+
+                var existing = childTasks.FirstOrDefault(ct => ct.ChildId == childId);
+                if (existing != null)
+                {
+                    existing.Tasks = normalizedTasks;
+                }
+                else
+                {
+                    childTasks.Add(new ChildTaskAssignmentDto
+                    {
+                        ChildId = childId,
+                        Tasks = normalizedTasks
+                    });
+                }
+
+                foreach (var cid in validChildIds)
+                {
+                    if (!childTasks.Any(ct => ct.ChildId == cid))
+                    {
+                        childTasks.Add(new ChildTaskAssignmentDto
+                        {
+                            ChildId = cid,
+                            Tasks = new List<string>()
+                        });
+                    }
+                }
+            }
+            else if (taskResult.TaskAllocationVersion == 1 && taskResult.AllTasksFlat != null)
+            {
+                childTasks = validChildIds
+                    .Select(cid => new ChildTaskAssignmentDto
+                    {
+                        ChildId = cid,
+                        Tasks = new List<string>()
+                    })
+                    .ToList();
+
+                foreach (var ct in childTasks)
+                {
+                    ct.Tasks = new List<string>(taskResult.AllTasksFlat);
+                }
+
+                var target = childTasks.FirstOrDefault(ct => ct.ChildId == childId);
+                if (target != null)
+                {
+                    target.Tasks = normalizedTasks;
+                }
+            }
+            else
+            {
+                childTasks = validChildIds
+                    .Select(cid => new ChildTaskAssignmentDto
+                    {
+                        ChildId = cid,
+                        Tasks = new List<string>()
+                    })
+                    .ToList();
+
+                var target = childTasks.FirstOrDefault(ct => ct.ChildId == childId);
+                if (target != null)
+                {
+                    target.Tasks = normalizedTasks;
+                }
+            }
+
+            string tasksJson = AssignedTaskCatalog.Serialize(childTasks);
+
+            object storedValue = !string.IsNullOrWhiteSpace(tasksJson)
+                ? (object)tasksJson
+                : DBNull.Value;
+
+            _db.Database.ExecuteSqlCommand(
+                "UPDATE Job SET AssignedTasks = @p0 WHERE Job_ID = @p1",
+                storedValue, jobId);
+
+            return GetJobDetails(jobId);
+        }
+
+        public JobDetailsResultDto RemoveChildTasks(int jobId, int parentId, int childId)
+        {
+            return UpdateChildTasks(jobId, parentId, childId, Enumerable.Empty<string>());
         }
 
         // =========================================================================
@@ -157,8 +323,8 @@ namespace WebApplication2.Services.Implementations
 
         /// <summary>
         /// Normalizes a weekday token ('Monday', 'mon', 'Thu', ...) to a
-        /// DayOfWeek using the same English-name semantics the old
-        /// ExpandSeriesDates matching used (full name OR 3-letter, case-insensitive).
+        /// DayOfWeek using the same English-name semantics as Phase 1A series expansion
+        /// (full name OR 3-letter, case-insensitive).
         /// </summary>
         internal static bool TryNormalizeWeekday(string raw, out DayOfWeek day)
         {
@@ -204,7 +370,7 @@ namespace WebApplication2.Services.Implementations
             return count;
         }
 
-        /// <summary>Day-by-day reference counter (mirrors ExpandSeriesDates exactly).
+        /// <summary>Day-by-day reference counter (mirrors Phase 1A series expansion exactly).
         /// Parity-tested against CountSeriesOccurrences for every regression span.</summary>
         public static int CountSeriesOccurrencesByIteration(DateTime start, DateTime end, ICollection<DayOfWeek> wanted)
         {
@@ -215,7 +381,7 @@ namespace WebApplication2.Services.Implementations
             return c;
         }
 
-        /// <summary>Builds the SQL-side mask csv (',Mon,Wed,') for DATENAME matching.</summary>
+        /// <summary>Builds the SQL-side mask csv (',Mon,Wed,') for language-independent weekday matching.</summary>
         private static string BuildWeekdayMaskCsv(IEnumerable<DayOfWeek> wanted)
         {
             return "," + string.Join(",", wanted.OrderBy(d => d).Select(d => CultureInfo.InvariantCulture.DateTimeFormat.GetAbbreviatedDayName(d))) + ",";
@@ -228,12 +394,6 @@ namespace WebApplication2.Services.Implementations
             return int.TryParse(raw, out v) && v > 0 ? v : 6000;
         }
 
-        private static bool LongSeriesEnabled()
-        {
-            return string.Equals(ConfigurationManager.AppSettings["EnableLongSeriesBookings"],
-                                 "true", StringComparison.OrdinalIgnoreCase);
-        }
-
         public CreateJobResult CreateJobForSitter(CreateJobDto dto)
         {
             if (dto == null)
@@ -241,11 +401,6 @@ namespace WebApplication2.Services.Implementations
 
             if (dto.ParentId <= 0 || dto.SitterId <= 0)
                 throw new ArgumentException("Parent ID and Sitter ID must be positive integers.");
-
-            // Phase 10.0 — validate the requested "Today's Required Tasks" BEFORE any
-            // mutation (pre-mutation validation ordering). Throws on unknown ids,
-            // dedupes, and treats null/empty as a valid zero-task booking.
-            var assignedTasks = AssignedTaskCatalog.Normalize(dto.AssignedTasks);
 
             // When NOT booking for all children, ChildId must be positive
             if (!dto.IsForAllChildren && dto.ChildId <= 0)
@@ -292,9 +447,39 @@ namespace WebApplication2.Services.Implementations
                 childIdsToBook = new List<int> { dto.ChildId };
             }
 
+            // Phase 2A — Pre-mutation validation of task allocations against the
+            // resolved booking children. Runs before any DB write or transaction.
+            string tasksJson;
+            if (dto.ChildTasks != null)
+            {
+                var normalizedChildTasks = AssignedTaskCatalog.NormalizeChildTasks(dto.ChildTasks, childIdsToBook);
+                tasksJson = AssignedTaskCatalog.Serialize(normalizedChildTasks);
+            }
+            else if (dto.AssignedTasks != null)
+            {
+                tasksJson = AssignedTaskCatalog.SerializeLegacy(dto.AssignedTasks);
+            }
+            else
+            {
+                tasksJson = null;
+            }
+
             decimal hourlyRate = ResolveRateForDate(sitter, dto.StartDate);
 
-            // 3. Calculate total hours based on start & end time
+            var primaryChildId = childIdsToBook[0];
+            var primaryChild = _db.Children.FirstOrDefault(c => c.Child_ID == primaryChildId);
+            var primaryChildName = primaryChild?.ChildName ?? "Child";
+            var parentRow = _db.Parents.FirstOrDefault(p => p.Parent_ID == dto.ParentId);
+            string parentName = parentRow != null ? parentRow.FullName : "A parent";
+
+            // 3. Calculate total hours based on start & end time (or SelectedOccurrences)
+            var allSlots = _db.TimeSlots.Where(ts => !ts.IsDeleted && ts.StartTime.HasValue && ts.EndTime.HasValue).ToList();
+
+            if (dto.SelectedOccurrences != null && dto.SelectedOccurrences.Count > 0)
+            {
+                return CreateJobsForSelectedOccurrences(dto, sitter, childIdsToBook, tasksJson, allSlots, primaryChildId, primaryChildName, parentName);
+            }
+
             TimeSpan startTime, endTime;
             if (!TimeSpan.TryParse(dto.StartTime, out startTime) || !TimeSpan.TryParse(dto.EndTime, out endTime))
                 throw new ArgumentException("Invalid time format.");
@@ -302,20 +487,29 @@ namespace WebApplication2.Services.Implementations
             if (endTime <= startTime)
                 throw new ArgumentException("End time must be after start time.");
 
-            double totalHours = (endTime - startTime).TotalHours;
-            decimal payment = hourlyRate * (decimal)totalHours;
-
             // 4. Pre-mutation validation ordering (API-B pattern):
             // Determine and validate which slot IDs cover the requested time range BEFORE creating the job
-            var allSlots = _db.TimeSlots.Where(ts => !ts.IsDeleted).ToList();
-            var requiredSlotIds = allSlots
-                .Where(ts => ts.StartTime.HasValue && ts.EndTime.HasValue &&
-                             ts.StartTime.Value < endTime && ts.EndTime.Value > startTime)
-                .Select(ts => ts.Slot_ID)
-                .ToList();
+            List<TimeSlot> selectedSlotObjects;
+            if (dto.SlotIds != null && dto.SlotIds.Count > 0)
+            {
+                var slotIdSet = new HashSet<int>(dto.SlotIds);
+                selectedSlotObjects = allSlots.Where(ts => slotIdSet.Contains(ts.Slot_ID)).ToList();
+            }
+            else
+            {
+                selectedSlotObjects = allSlots
+                    .Where(ts => ts.StartTime.Value < endTime && ts.EndTime.Value > startTime)
+                    .ToList();
+            }
+            var requiredSlotIds = selectedSlotObjects.Select(ts => ts.Slot_ID).ToList();
 
             if (!requiredSlotIds.Any())
                 throw new InvalidOperationException("No suitable time slots found for the given time range.");
+
+            double totalHours = selectedSlotObjects.Sum(ts => (ts.EndTime.Value - ts.StartTime.Value).TotalHours);
+            if (totalHours <= 0)
+                totalHours = (endTime - startTime).TotalHours;
+            decimal payment = hourlyRate * (decimal)totalHours;
 
             // 5. Determine whether this is a recurring series
             bool isSeries =
@@ -336,67 +530,86 @@ namespace WebApplication2.Services.Implementations
                         : "Select at least one weekday for a recurring booking.");
             }
 
-            var primaryChildId = childIdsToBook[0];
-            var primaryChild = _db.Children.FirstOrDefault(c => c.Child_ID == primaryChildId);
-            var primaryChildName = primaryChild?.ChildName ?? "Child";
-
             if (!isSeries)
             {
                 var jobTitle = childIdsToBook.Count == 1
                     ? $"Care needed for {primaryChildName} in {dto.City ?? "your city"} on {dto.StartDate:MMM dd}"
                     : $"Care needed for {childIdsToBook.Count} children in {dto.City ?? "your city"} on {dto.StartDate:MMM dd}";
 
-                var job = new Job
+                int jobId = 0;
+                using (var tx = _db.Database.BeginTransaction())
                 {
-                    Parent_ID = dto.ParentId,
-                    Child_ID = primaryChildId,          // primary child (backward compatibility)
-                    Title = jobTitle,
-                    Description = childIdsToBook.Count > 1
-                        ? $"Babysitting required for {childIdsToBook.Count} children"
-                        : "Babysitting required",
-                    JobDate = dto.StartDate,
-                    Status = JobStatus.Open.ToDisplayString(),
-                    AssignedSitter_ID = null,
-                    Payment = payment,
-                    City = dto.City ?? "",
-                    JobSeries_ID = null,
-                    SeriesOccurrenceIndex = 1
-                };
-
-                _db.Jobs.Add(job);
-                _db.SaveChanges();
-
-                // 5b. Link every child to this single job (JobChildren lives outside
-                //     the EDMX, so insert via raw SQL — same pattern as JobInvitation).
-                foreach (var childId in childIdsToBook.Distinct())
-                {
-                    _db.Database.ExecuteSqlCommand(
-                        "INSERT INTO JobChildren (Job_ID, Child_ID, IsDeleted) VALUES (@p0, @p1, 0)",
-                        job.Job_ID, childId);
-                }
-
-                // 6. Create JobTimeSlot entries
-                foreach (var slotId in requiredSlotIds)
-                {
-                    _db.JobTimeSlots.Add(new JobTimeSlot
+                    int lockResult = AcquireSitterBookingLock(sitter.Sitter_ID);
+                    if (lockResult < 0)
                     {
-                        Job_ID = job.Job_ID,
-                        Slot_ID = slotId
-                    });
-                }
+                        throw new InvalidOperationException("Unable to acquire booking lock due to concurrent activity. Please try again.");
+                    }
 
-                _db.SaveChanges();
+                    ValidateSingleDayAvailability(dto, sitter, dto.StartDate.Date, startTime, endTime, requiredSlotIds);
 
-                // 7. Geo-matching: persist job coordinates via raw SQL
-                if (dto.Latitude.HasValue && dto.Longitude.HasValue)
-                {
+                    var job = new Job
+                    {
+                        Parent_ID = dto.ParentId,
+                        Child_ID = primaryChildId,          // primary child (backward compatibility)
+                        Title = jobTitle,
+                        Description = childIdsToBook.Count > 1
+                            ? $"Babysitting required for {childIdsToBook.Count} children"
+                            : "Babysitting required",
+                        JobDate = dto.StartDate.Date,
+                        Status = JobStatus.Open.ToDisplayString(),
+                        AssignedSitter_ID = null,
+                        Payment = payment,
+                        City = dto.City ?? "",
+                        JobSeries_ID = null,
+                        SeriesOccurrenceIndex = 1
+                    };
+
+                    _db.Jobs.Add(job);
+                    _db.SaveChanges();
+                    jobId = job.Job_ID;
+
+                    // 5b. Link every child to this single job (JobChildren lives outside
+                    //     the EDMX, so insert via raw SQL — same pattern as JobInvitation).
+                    foreach (var childId in childIdsToBook.Distinct())
+                    {
+                        _db.Database.ExecuteSqlCommand(
+                            "INSERT INTO JobChildren (Job_ID, Child_ID, IsDeleted) VALUES (@p0, @p1, 0)",
+                            job.Job_ID, childId);
+                    }
+
+                    // 6. Create JobTimeSlot entries
+                    foreach (var slotId in requiredSlotIds)
+                    {
+                        _db.JobTimeSlots.Add(new JobTimeSlot
+                        {
+                            Job_ID = job.Job_ID,
+                            Slot_ID = slotId
+                        });
+                    }
+
+                    _db.SaveChanges();
+
+                    // Auto-invite sitter INSIDE transaction (atomic)
                     _db.Database.ExecuteSqlCommand(
-                        "UPDATE Job SET Latitude = @p0, Longitude = @p1 WHERE Job_ID = @p2",
-                        dto.Latitude.Value, dto.Longitude.Value, job.Job_ID);
-                }
+                        "INSERT INTO JobInvitation (Job_ID, Sitter_ID, Status, InvitedAt) VALUES (@p0, @p1, N'Invited', SYSUTCDATETIME())",
+                        job.Job_ID, dto.SitterId);
 
-                // Phase 10.0 — carry the booking's task allocation onto the job.
-                PersistAssignedTasks(job.Job_ID, assignedTasks);
+                    InsertNotification(dto.SitterId, "Sitter",
+                        parentName + " invited you to a job: " + jobTitle, "InvitationReceived");
+
+                    // 7. Geo-matching: persist job coordinates via raw SQL
+                    if (dto.Latitude.HasValue && dto.Longitude.HasValue)
+                    {
+                        _db.Database.ExecuteSqlCommand(
+                            "UPDATE Job SET Latitude = @p0, Longitude = @p1 WHERE Job_ID = @p2",
+                            dto.Latitude.Value, dto.Longitude.Value, job.Job_ID);
+                    }
+
+                    // Phase 10.0 / 2A — carry the booking's task allocation onto the job.
+                    PersistAssignedTasksJson(job.Job_ID, tasksJson);
+
+                    tx.Commit();
+                }
 
                 var message = childIdsToBook.Count > 1
                     ? $"Booking request sent for {childIdsToBook.Count} children. The sitter can now accept it."
@@ -406,7 +619,7 @@ namespace WebApplication2.Services.Implementations
                 {
                     Success = true,
                     Message = message,
-                    JobId = job.Job_ID,
+                    JobId = jobId,
                     JobSeries_ID = null,
                     SeriesCount = 1
                 };
@@ -433,6 +646,14 @@ namespace WebApplication2.Services.Implementations
             if (seriesEnd < seriesStart)
                 throw new ArgumentException("End date must be on or after start date.");
 
+            // E7 - 1,825-day maximum span (5 years). Backend is authoritative.
+            // spanDays = (seriesEnd - seriesStart).TotalDays; inclusive calendar dates = spanDays + 1.
+            int spanDays = (int)(seriesEnd - seriesStart).TotalDays;
+            if (spanDays >= 1825)
+                throw new InvalidOperationException(
+                    $"Series span cannot exceed 1,825 calendar days (5 years). Requested span is {spanDays} days. " +
+                    "Shorten the end date or book a single day instead.");
+
             // Weekday mask - same semantics as before (full or 3-letter, English, case-insensitive)
             var wantedDays = new HashSet<DayOfWeek>();
             foreach (var rawDay in dto.SelectedDays)
@@ -455,11 +676,9 @@ namespace WebApplication2.Services.Implementations
                     $"This schedule would create {occCount} bookings (limit {ceiling}). " +
                     "Reduce the number of weekdays per week or shorten the end date.");
 
-            // Kill-switch (Phase 1B gate): while disabled, spans beyond today's 365-day
-            // behavior are REJECTED explicitly - never silently truncated.
-            if (!LongSeriesEnabled() && (seriesEnd - seriesStart).TotalDays > 365)
-                throw new InvalidOperationException(
-                    "Long recurring bookings are not yet enabled. The maximum enabled series span is 365 days.");
+            // No contract span limit: the mandatory end date is the business boundary.
+            // Occurrence count is capped by MaxSeriesOccurrences (checked above); no
+            // date within [seriesStart, seriesEnd] is ever silently dropped.
 
             // G1: recurring ("Repeat Days") creation requires the dbo.JobSeries
             // schema. This is a read-only pre-write availability check - it never
@@ -507,12 +726,6 @@ namespace WebApplication2.Services.Implementations
                 headDate = headDate.AddDays(1);
             if (headDate > seriesEnd)
                 throw new InvalidOperationException("No dates matched the selected weekdays in that range.");
-            int spanDays = (int)(seriesEnd - seriesStart).TotalDays;
-            string tasksJson = (assignedTasks != null && assignedTasks.Count > 0)
-                ? Newtonsoft.Json.JsonConvert.SerializeObject(assignedTasks)
-                : null;
-            var parentRow = _db.Parents.FirstOrDefault(p => p.Parent_ID == dto.ParentId);
-            string parentName = parentRow != null ? parentRow.FullName : "A parent";
             string titleBase = childIdsToBook.Count == 1
                 ? $"Care needed for {primaryChildName} in {dto.City ?? "your city"}"
                 : $"Care needed for {childIdsToBook.Count} children in {dto.City ?? "your city"}";
@@ -526,6 +739,26 @@ namespace WebApplication2.Services.Implementations
             {
                 using (var tx = _db.Database.BeginTransaction())
                 {
+                    // D1 - Booking-time availability revalidation (requirement D)
+                    // Reuses the same availability eligibility policy as MatchingService.SearchSitters.
+                    // Runs inside the transaction AFTER acquiring an exclusive sitter booking lock
+                    // so two concurrent requests cannot both validate and book overlapping schedules.
+                    // The lock is transaction-owned: released automatically on commit or rollback.
+                    int lockResult = AcquireSitterBookingLock(sitter.Sitter_ID);
+                    if (lockResult < 0)
+                    {
+                        throw new InvalidOperationException("Unable to acquire booking lock due to concurrent activity. Please try again.");
+                    }
+
+                    if (isSeries)
+                    {
+                        ValidateSeriesAvailability(dto, sitter, seriesStart, seriesEnd, wantedDays, startTime, endTime, requiredSlotIds);
+                    }
+                    else
+                    {
+                        ValidateSingleDayAvailability(dto, sitter, seriesStart, startTime, endTime, requiredSlotIds);
+                    }
+
                     // 1) head job - identity read in the SAME batch (no cross-batch SCOPE_IDENTITY)
                     headJobId = _db.Database.SqlQuery<int>(
                         "INSERT INTO Job (Parent_ID, Child_ID, Title, Description, JobDate, Status, Payment, City, IsDeleted, JobSeries_ID, SeriesOccurrenceIndex) " +
@@ -544,34 +777,31 @@ namespace WebApplication2.Services.Implementations
                     _seriesRepo.Insert(headJobId, seriesStart, seriesEnd, maskDisplay,
                         startTime, endTime, "Active", dto.ClientRequestId);
 
-                    // 3) head self-reference + assigned-task JSON (+ geo for the whole series)
+                    // 3) head self-reference + assigned-task JSON
                     _db.Database.ExecuteSqlCommand(
                         "UPDATE Job SET JobSeries_ID = @p0, AssignedTasks = @p1 WHERE Job_ID = @p2",
                         headJobId, (object)tasksJson ?? DBNull.Value, headJobId);
-                    if (dto.Latitude.HasValue && dto.Longitude.HasValue)
-                    {
-                        _db.Database.ExecuteSqlCommand(
-                            "UPDATE Job SET Latitude = @p0, Longitude = @p1 WHERE JobSeries_ID = @p2",
-                            dto.Latitude.Value, dto.Longitude.Value, headJobId);
-                    }
 
-                    // 4) sibling occurrences - ONE set-based INSERT. DETERMINISTIC date
-                    //    numbers: ROW_NUMBER over the small ordered sys.all_objects (dense
-                    //    0..N) x VALUES(0..15), then TOP(@span) ORDER BY n => exactly
-                    //    {0..span-1}. (An earlier TOP+ROW_NUMBER(SELECT NULL) cross-join
-                    //    construct proved plan-dependent: gaps/tail loss under EF6.)
-                    //    span is bounded by E5: occ <= ceiling, mask >= 1 day => span <= 7*ceiling.
+                    // 4) sibling occurrences - ONE set-based INSERT. Every date in the
+                    //    validated [seriesStart, seriesEnd] range is generated by a recursive
+                    //    CTE (OPTION MAXRECURSION 0) so no occurrence can be silently dropped
+                    //    due to a sys.all_objects row-count limit; only dates after the head
+                    //    occurrence that match the weekday mask are inserted.
                     _db.Database.ExecuteSqlCommand(
-                        ";WITH ar AS (SELECT ROW_NUMBER() OVER (ORDER BY object_id) - 1 AS rn FROM sys.all_objects), " +
-                        "nums AS (SELECT TOP (@span) ar.rn * 16 + v.n AS n " +
-                        "FROM ar CROSS JOIN (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15)) v(n) " +
-                        "ORDER BY ar.rn * 16 + v.n), " +
-                        "d AS (SELECT DATEADD(DAY, n + 1, CAST(@start AS date)) AS dt FROM nums) " +
+                        ";WITH dates AS (" +
+                        "  SELECT CAST(@start AS date) AS dt " +
+                        "  UNION ALL " +
+                        "  SELECT DATEADD(DAY, 1, dt) FROM dates WHERE dt < @end" +
+                        "), d AS (" +
+                        "  SELECT dt FROM dates WHERE dt > @headDate AND dt <= @end " +
+                        "    AND CHARINDEX(',' + CASE ((DATEDIFF(DAY, '20000103', dt) % 7) + 7) % 7 WHEN 0 THEN 'Mon' WHEN 1 THEN 'Tue' WHEN 2 THEN 'Wed' WHEN 3 THEN 'Thu' WHEN 4 THEN 'Fri' WHEN 5 THEN 'Sat' WHEN 6 THEN 'Sun' END + ',', @mask) > 0" +
+                        ")" +
                         "INSERT INTO Job (Parent_ID, Child_ID, Title, Description, JobDate, Status, Payment, City, IsDeleted, JobSeries_ID, SeriesOccurrenceIndex, AssignedTasks) " +
                         "SELECT @pid, @cid, @tprefix + CAST(ROW_NUMBER() OVER (ORDER BY d.dt) + 1 AS varchar(12)) + @tsuffix, @desc, d.dt, N'Open', @pay, @city, 0, @head, ROW_NUMBER() OVER (ORDER BY d.dt) + 1, @tasks " +
-                        "FROM d WHERE d.dt > @headDate AND d.dt <= @end AND CHARINDEX(',' + LEFT(DATENAME(weekday, d.dt), 3) + ',', @mask) > 0",
-                        new SqlParameter("@span", SqlDbType.Int) { Value = spanDays },
+                        "FROM d " +
+                        "OPTION (MAXRECURSION 0)",
                         new SqlParameter("@start", SqlDbType.Date) { Value = seriesStart },
+                        new SqlParameter("@end", SqlDbType.Date) { Value = seriesEnd },
                         new SqlParameter("@pid", SqlDbType.Int) { Value = dto.ParentId },
                         new SqlParameter("@cid", SqlDbType.Int) { Value = primaryChildId },
                         new SqlParameter("@tprefix", SqlDbType.NVarChar) { Value = titleBase + " (Series " },
@@ -581,9 +811,17 @@ namespace WebApplication2.Services.Implementations
                         new SqlParameter("@city", SqlDbType.NVarChar, 100) { Value = dto.City ?? "" },
                         new SqlParameter("@head", SqlDbType.Int) { Value = headJobId },
                         new SqlParameter("@headDate", SqlDbType.Date) { Value = headDate },
-                        new SqlParameter("@end", SqlDbType.Date) { Value = seriesEnd },
                         new SqlParameter("@tasks", SqlDbType.NVarChar) { Value = (object)tasksJson ?? DBNull.Value },
                         new SqlParameter("@mask", SqlDbType.NVarChar, 64) { Value = maskCsv });
+
+                    // Every occurrence participates in later geo-aware matching,
+                    // so apply the selected location only after siblings exist.
+                    if (dto.Latitude.HasValue && dto.Longitude.HasValue)
+                    {
+                        _db.Database.ExecuteSqlCommand(
+                            "UPDATE Job SET Latitude = @p0, Longitude = @p1 WHERE JobSeries_ID = @p2",
+                            dto.Latitude.Value, dto.Longitude.Value, headJobId);
+                    }
 
                     // 5) children (set-based across the whole series)
                     foreach (var childId in childIdsToBook.Distinct())
@@ -964,13 +1202,48 @@ namespace WebApplication2.Services.Implementations
             dto.Longitude = _db.Database.SqlQuery<double?>(
                 "SELECT Longitude FROM Job WHERE Job_ID = @p0", jobId).FirstOrDefault();
 
-            // Phase 10.0 — read the task allocation persisted at booking time.
+            // Phase 10.0 / 2A — read the task allocation persisted at booking time.
             // The column lives outside the frozen EDMX, so it is read via raw
-            // SQL (same pattern as Latitude/Longitude above). Historical jobs
-            // with NULL degrade to an empty list, never null.
+            // SQL (same pattern as Latitude/Longitude above).
             var assignedTasksRaw = _db.Database.SqlQuery<string>(
                 "SELECT AssignedTasks FROM Job WHERE Job_ID = @p0", jobId).FirstOrDefault();
-            dto.AssignedTasks = AssignedTaskCatalog.Deserialize(assignedTasksRaw);
+            var taskResult = AssignedTaskCatalog.DeserializeSmart(assignedTasksRaw);
+            var validJobChildIds = new HashSet<int>(
+                dto.Children != null ? dto.Children.Select(c => c.Child_ID) : Enumerable.Empty<int>());
+
+            if (taskResult.TaskAllocationVersion == 2)
+            {
+                bool hasOrphanedChild = taskResult.ChildTasks.Any(ct => !validJobChildIds.Contains(ct.ChildId));
+                if (hasOrphanedChild)
+                {
+                    Trace.TraceWarning(
+                        $"JobService.GetJobDetails: Stored V2 allocation for Job {jobId} contains child IDs not belonging to this job. Discarding V2 allocation to prevent cross-child leakage.");
+                    dto.TaskAllocationVersion = 0;
+                    dto.ChildTasks = new List<ChildTaskAssignmentDto>();
+                    dto.AssignedTasks = new List<string>();
+                }
+                else
+                {
+                    dto.TaskAllocationVersion = 2;
+                    dto.ChildTasks = taskResult.ChildTasks;
+                    dto.AssignedTasks = taskResult.AllTasksFlat;
+
+                    if (dto.Children != null)
+                    {
+                        foreach (var child in dto.Children)
+                        {
+                            var match = taskResult.ChildTasks.FirstOrDefault(ct => ct.ChildId == child.Child_ID);
+                            child.AssignedTasks = match != null ? match.Tasks : new List<string>();
+                        }
+                    }
+                }
+            }
+            else
+            {
+                dto.TaskAllocationVersion = taskResult.TaskAllocationVersion;
+                dto.ChildTasks = taskResult.ChildTasks;
+                dto.AssignedTasks = taskResult.AllTasksFlat;
+            }
 
             // Phase 8c: "Earned so far" across completed days of this series.
             // Uses the injected _db (this method has no local context).
@@ -1007,23 +1280,106 @@ namespace WebApplication2.Services.Implementations
             if (jobIds == null || jobIds.Count == 0)
                 throw new ArgumentException("No jobs provided.");
 
-            var sitter = _db.Babysitters.FirstOrDefault(b => b.Sitter_ID == sitterId && !b.IsDeleted);
-            if (sitter == null)
-                throw new KeyNotFoundException("Sitter not found.");
-
-            string openStatus = JobStatus.Open.ToDisplayString();
-            var jobs = _db.Jobs.Where(j => jobIds.Contains(j.Job_ID) && !j.IsDeleted && j.Status == openStatus).ToList();
-            if (jobs.Count != jobIds.Count)
-                throw new InvalidOperationException("One or more jobs are no longer available.");
-
-            foreach (var job in jobs)
+            using (var tx = _db.Database.BeginTransaction())
             {
-                job.AssignedSitter_ID = sitterId;
-                job.Status = JobStatus.Assigned.ToDisplayString();
-            }
+                try
+                {
+                    var helper = new BookingConsistencyHelper(_db);
 
-            _db.SaveChanges();
-            return jobs.Count;
+                    // Acquire sitter lock before any validation
+                    int lockResult = helper.AcquireSitterBookingLock(sitterId);
+                    if (lockResult < 0)
+                        throw new InvalidOperationException("Could not acquire sitter booking lock.");
+
+                    // Reload all requested jobs after lock
+                    var sitter = _db.Babysitters.FirstOrDefault(b => b.Sitter_ID == sitterId && !b.IsDeleted);
+                    if (sitter == null)
+                        throw new KeyNotFoundException("Sitter not found.");
+
+                    string openStatus = JobStatus.Open.ToDisplayString();
+                    var jobs = _db.Jobs.Where(j => jobIds.Contains(j.Job_ID) && !j.IsDeleted && j.Status == openStatus).ToList();
+                    if (jobs.Count != jobIds.Count)
+                        throw new InvalidOperationException("One or more jobs are no longer available.");
+
+                    // Pre-load slots for all jobs
+                    var batchSlotsByJob = new Dictionary<int, List<int>>();
+                    foreach (var job in jobs)
+                    {
+                        var slots = _db.JobTimeSlots
+                            .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
+                            .Select(js => js.Slot_ID.Value)
+                            .ToList();
+                        batchSlotsByJob[job.Job_ID] = slots;
+                    }
+
+                    // Revalidate: each job against existing assignments
+                    foreach (var job in jobs)
+                    {
+                        helper.ValidateJobAvailability(sitterId, job.JobDate, batchSlotsByJob[job.Job_ID], job.City);
+
+                        // Check series-wide conflicts for siblings not in this batch
+                        if (job.JobSeries_ID.HasValue)
+                        {
+                            var seriesSiblings = _db.Jobs.Where(
+                                j => j.JobSeries_ID == job.JobSeries_ID && !j.IsDeleted &&
+                                     j.Status == openStatus && !jobIds.Contains(j.Job_ID)).ToList();
+                            foreach (var sibling in seriesSiblings)
+                            {
+                                var siblingSlots = _db.JobTimeSlots
+                                    .Where(js => js.Job_ID == sibling.Job_ID && js.Slot_ID.HasValue)
+                                    .Select(js => js.Slot_ID.Value)
+                                    .ToList();
+                                if (helper.HasConflict(sitterId, sibling.JobDate, siblingSlots))
+                                    throw new InvalidOperationException($"Series conflict with sibling job {sibling.Job_ID}.");
+                            }
+                        }
+                    }
+
+                    // Check every job against every other job in the batch
+                    for (int i = 0; i < jobs.Count; i++)
+                    {
+                        for (int j = i + 1; j < jobs.Count; j++)
+                        {
+                            var job1 = jobs[i];
+                            var job2 = jobs[j];
+                            if (job1.JobDate == job2.JobDate)
+                            {
+                                var overlap = batchSlotsByJob[job1.Job_ID].Intersect(batchSlotsByJob[job2.Job_ID]).Any();
+                                if (overlap)
+                                    throw new InvalidOperationException($"Jobs {job1.Job_ID} and {job2.Job_ID} have overlapping slots on the same date.");
+                            }
+                        }
+                    }
+
+                    // Assign all requested jobs
+                    foreach (var job in jobs)
+                    {
+                        job.AssignedSitter_ID = sitterId;
+                        job.Status = JobStatus.Assigned.ToDisplayString();
+                    }
+
+                    _db.SaveChanges();
+
+                    // Mark this sitter's invitations as Accepted for the assigned jobs
+                    foreach (var job in jobs)
+                    {
+                        _db.Database.ExecuteSqlCommand(
+                            "UPDATE JobInvitation SET Status = 'Accepted', RespondedAt = @UtcNow " +
+                            "WHERE Job_ID = @JobId AND Sitter_ID = @SitterId AND Status = 'Invited'",
+                            new SqlParameter("@UtcNow", DateTime.UtcNow),
+                            new SqlParameter("@JobId", job.Job_ID),
+                            new SqlParameter("@SitterId", sitterId));
+                    }
+
+                    tx.Commit();
+                    return jobs.Count;
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
+                }
+            }
         }
 
         public void ConfirmJob(int jobId, int sitterId)
@@ -1031,28 +1387,66 @@ namespace WebApplication2.Services.Implementations
             if (jobId <= 0 || sitterId <= 0)
                 throw new ArgumentException("Job ID and Sitter ID must be positive integers.");
 
-            var sitter = _db.Babysitters.FirstOrDefault(b => b.Sitter_ID == sitterId && !b.IsDeleted);
-            if (sitter == null)
-                throw new KeyNotFoundException("Sitter not found.");
+            using (var tx = _db.Database.BeginTransaction())
+            {
+                try
+                {
+                    var helper = new BookingConsistencyHelper(_db);
 
-            var job = _db.Jobs.FirstOrDefault(j => j.Job_ID == jobId && !j.IsDeleted);
-            if (job == null)
-                throw new KeyNotFoundException("Job not found.");
+                    // Acquire sitter lock before any validation
+                    int lockResult = helper.AcquireSitterBookingLock(sitterId);
+                    if (lockResult < 0)
+                        throw new InvalidOperationException("Could not acquire sitter booking lock.");
 
-            if (job.AssignedSitter_ID != null)
-                throw new InvalidOperationException("Job already assigned.");
+                    // Reload job after lock
+                    var sitter = _db.Babysitters.FirstOrDefault(b => b.Sitter_ID == sitterId && !b.IsDeleted);
+                    if (sitter == null)
+                        throw new KeyNotFoundException("Sitter not found.");
 
-            job.AssignedSitter_ID = sitterId;
-            job.Status = JobStatus.Assigned.ToDisplayString();
-            _db.SaveChanges();
+                    var job = _db.Jobs.FirstOrDefault(j => j.Job_ID == jobId && !j.IsDeleted);
+                    if (job == null)
+                        throw new KeyNotFoundException("Job not found.");
 
-            // Phase 6: mark this sitter's invitation as Accepted so the badge turns blue
-            _db.Database.ExecuteSqlCommand(
-                "UPDATE JobInvitation SET Status = 'Accepted', RespondedAt = @UtcNow " +
-                "WHERE Job_ID = @JobId AND Sitter_ID = @SitterId AND Status = 'Invited'",
-                new SqlParameter("@UtcNow", DateTime.UtcNow),
-                new SqlParameter("@JobId", jobId),
-                new SqlParameter("@SitterId", sitterId));
+                    if (job.AssignedSitter_ID != null || job.Status != JobStatus.Open.ToDisplayString())
+                        throw new InvalidOperationException("Job is no longer open.");
+
+                    // Revalidate conflict after lock
+                    var jobSlots = _db.JobTimeSlots
+                        .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
+                        .Select(js => js.Slot_ID.Value)
+                        .ToList();
+
+                    helper.ValidateJobAvailability(sitterId, job.JobDate, jobSlots, job.City);
+
+                    // Check series-wide conflicts if this is a series job
+                    if (job.JobSeries_ID.HasValue)
+                    {
+                        string clashDate = helper.FindSeriesConflictDate(sitterId, job.JobSeries_ID.Value, job.Job_ID);
+                        if (clashDate != null)
+                            throw new InvalidOperationException("That sitter now has a conflicting booking on " + clashDate + ".");
+                    }
+
+                    // Assign the sitter
+                    job.AssignedSitter_ID = sitterId;
+                    job.Status = JobStatus.Assigned.ToDisplayString();
+
+                    // Phase 6: mark this sitter's invitation as Accepted
+                    _db.Database.ExecuteSqlCommand(
+                        "UPDATE JobInvitation SET Status = 'Accepted', RespondedAt = @UtcNow " +
+                        "WHERE Job_ID = @JobId AND Sitter_ID = @SitterId AND Status = 'Invited'",
+                        new SqlParameter("@UtcNow", DateTime.UtcNow),
+                        new SqlParameter("@JobId", jobId),
+                        new SqlParameter("@SitterId", sitterId));
+
+                    _db.SaveChanges();
+                    tx.Commit();
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
+                }
+            }
         }
 
         public JobStatusUpdateResultDto UpdateJobStatus(int jobId, string requestedStatus, string currentRole, int currentUserId)
@@ -2240,6 +2634,306 @@ namespace WebApplication2.Services.Implementations
         /// never throws, so the caller can safely return a 503 readiness message
         /// instead of a raw SQL error.
         /// </summary>
+        private CreateJobResult CreateJobsForSelectedOccurrences(
+            CreateJobDto dto,
+            Babysitter sitter,
+            List<int> childIdsToBook,
+            string tasksJson,
+            List<TimeSlot> allSlots,
+            int primaryChildId,
+            string primaryChildName,
+            string parentName)
+        {
+            var slotMap = allSlots.ToDictionary(s => s.Slot_ID, s => s);
+
+            // Normalize and merge duplicate dates in SelectedOccurrences
+            var groupedOccurrences = dto.SelectedOccurrences
+                .Where(o => o != null && o.SlotIds != null && o.SlotIds.Count > 0)
+                .GroupBy(o => o.Date.Date)
+                .Select(g => new
+                {
+                    Date = g.Key,
+                    SlotIds = g.SelectMany(x => x.SlotIds).Distinct().ToList()
+                })
+                .OrderBy(o => o.Date)
+                .ToList();
+
+            if (groupedOccurrences.Count == 0)
+                throw new ArgumentException("Select at least one available date and time period.");
+
+            foreach (var occ in groupedOccurrences)
+            {
+                if (occ.SlotIds.Any(id => !slotMap.ContainsKey(id)))
+                    throw new InvalidOperationException("Selection contains an invalid or retired time slot.");
+            }
+
+            bool isSeries = groupedOccurrences.Count > 1 ||
+                            string.Equals(dto.AvailabilityType, "Repeat Days", StringComparison.OrdinalIgnoreCase);
+
+            DateTime seriesStart = groupedOccurrences.First().Date;
+            DateTime seriesEnd = groupedOccurrences.Last().Date;
+
+            if (isSeries)
+            {
+                if (!string.IsNullOrWhiteSpace(dto.EndDate))
+                {
+                    DateTime parsedEnd;
+                    if (!DateTime.TryParseExact(dto.EndDate.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out parsedEnd))
+                        throw new ArgumentException("End date is not a valid date (expected YYYY-MM-DD).");
+                    if (parsedEnd.Date < seriesStart)
+                        throw new ArgumentException("End date must be on or after start date.");
+                    seriesEnd = parsedEnd.Date;
+                }
+
+                int spanDays = (int)(seriesEnd - seriesStart).TotalDays;
+                if (spanDays >= 1825)
+                    throw new InvalidOperationException(
+                        $"Series span cannot exceed 1,825 calendar days (5 years). Requested span is {spanDays} days.");
+
+                int ceiling = ReadMaxSeriesOccurrences();
+                if (groupedOccurrences.Count > ceiling)
+                    throw new InvalidOperationException(
+                        $"This schedule would create {groupedOccurrences.Count} bookings (limit {ceiling}).");
+
+                if (!JobSeriesTableExists())
+                {
+                    return new CreateJobResult
+                    {
+                        Success = false,
+                        Message = "Recurring bookings are temporarily unavailable. Please book a single day instead.",
+                        PreferSingleDay = true
+                    };
+                }
+
+                if (!string.IsNullOrWhiteSpace(dto.ClientRequestId))
+                {
+                    var pre = _seriesRepo.FindByClientRequestId(dto.ClientRequestId);
+                    if (pre != null)
+                    {
+                        if (pre.ParentId != dto.ParentId)
+                            throw new InvalidOperationException("Request id conflict. Retry with a new request id.");
+                        return new CreateJobResult
+                        {
+                            Success = true,
+                            Message = $"Duplicate request; returning original series ({pre.OccurrenceCount} bookings).",
+                            JobId = pre.HeadJobId,
+                            JobSeries_ID = pre.JobSeries_ID,
+                            SeriesCount = pre.OccurrenceCount,
+                            IdempotentReplay = true
+                        };
+                    }
+                }
+            }
+
+            string titleBase = childIdsToBook.Count == 1
+                ? $"Care needed for {primaryChildName} in {dto.City ?? "your city"}"
+                : $"Care needed for {childIdsToBook.Count} children in {dto.City ?? "your city"}";
+            string jobDescription = childIdsToBook.Count > 1
+                ? $"Babysitting required for {childIdsToBook.Count} children"
+                : "Babysitting required";
+
+            int headJobId = 0;
+
+            try
+            {
+                using (var tx = _db.Database.BeginTransaction())
+                {
+                    int lockResult = AcquireSitterBookingLock(sitter.Sitter_ID);
+                    if (lockResult < 0)
+                        throw new InvalidOperationException("Unable to acquire booking lock due to concurrent activity. Please try again.");
+
+                    // Revalidate every selected occurrence (slot-level availability + no confirmed booking conflict)
+                    foreach (var occ in groupedOccurrences)
+                    {
+                        var occSlots = occ.SlotIds.Select(id => slotMap[id]).ToList();
+                        var minStart = occSlots.Min(s => s.StartTime.Value);
+                        var maxEnd = occSlots.Max(s => s.EndTime.Value);
+                        _consistency.ValidateSingleDayAvailability(
+                            sitter.Sitter_ID, occ.Date, minStart, maxEnd, occ.SlotIds, dto.City);
+                    }
+
+                    int totalOcc = groupedOccurrences.Count;
+                    for (int idx = 0; idx < totalOcc; idx++)
+                    {
+                        var occ = groupedOccurrences[idx];
+                        decimal occRate = ResolveRateForDate(sitter, occ.Date);
+                        double occHours = occ.SlotIds.Sum(id => (slotMap[id].EndTime.Value - slotMap[id].StartTime.Value).TotalHours);
+                        decimal occPayment = occRate * (decimal)occHours;
+
+                        string occTitle = isSeries
+                            ? $"{titleBase} (Series {idx + 1} of {totalOcc})"
+                            : $"{titleBase} on {occ.Date:MMM dd}";
+
+                        int jobId = _db.Database.SqlQuery<int>(
+                            "INSERT INTO Job (Parent_ID, Child_ID, Title, Description, JobDate, Status, Payment, City, IsDeleted, JobSeries_ID, SeriesOccurrenceIndex, AssignedTasks) " +
+                            "VALUES (@p0, @p1, @p2, @p3, @p4, N'Open', @p5, @p6, 0, @p7, @p8, @p9); SELECT CAST(SCOPE_IDENTITY() AS int);",
+                            new SqlParameter("@p0", SqlDbType.Int) { Value = dto.ParentId },
+                            new SqlParameter("@p1", SqlDbType.Int) { Value = primaryChildId },
+                            new SqlParameter("@p2", SqlDbType.NVarChar, 200) { Value = occTitle },
+                            new SqlParameter("@p3", SqlDbType.NVarChar) { Value = jobDescription },
+                            new SqlParameter("@p4", SqlDbType.Date) { Value = occ.Date },
+                            new SqlParameter("@p5", SqlDbType.Decimal) { Value = occPayment },
+                            new SqlParameter("@p6", SqlDbType.NVarChar, 100) { Value = dto.City ?? "" },
+                            new SqlParameter("@p7", SqlDbType.Int) { Value = (idx == 0 || !isSeries) ? (object)DBNull.Value : headJobId },
+                            new SqlParameter("@p8", SqlDbType.Int) { Value = idx + 1 },
+                            new SqlParameter("@p9", SqlDbType.NVarChar) { Value = (object)tasksJson ?? DBNull.Value })
+                            .First();
+
+                        if (idx == 0)
+                        {
+                            headJobId = jobId;
+                            if (isSeries)
+                            {
+                                var firstOccSlots = occ.SlotIds.Select(id => slotMap[id]).ToList();
+                                var wantedDays = groupedOccurrences
+                                    .Select(o => o.Date.DayOfWeek)
+                                    .Distinct()
+                                    .OrderBy(d => d)
+                                    .ToList();
+                                string maskDisplay = string.Join(",", wantedDays.Select(d => CultureInfo.InvariantCulture.DateTimeFormat.GetAbbreviatedDayName(d)));
+                                _seriesRepo.Insert(headJobId, seriesStart, seriesEnd, maskDisplay,
+                                    firstOccSlots.Min(s => s.StartTime.Value),
+                                    firstOccSlots.Max(s => s.EndTime.Value),
+                                    "Active", dto.ClientRequestId);
+                                _db.Database.ExecuteSqlCommand(
+                                    "UPDATE Job SET JobSeries_ID = @p0 WHERE Job_ID = @p1",
+                                    headJobId, headJobId);
+                            }
+                        }
+
+                        if (dto.Latitude.HasValue && dto.Longitude.HasValue)
+                        {
+                            _db.Database.ExecuteSqlCommand(
+                                "UPDATE Job SET Latitude = @p0, Longitude = @p1 WHERE Job_ID = @p2",
+                                dto.Latitude.Value, dto.Longitude.Value, jobId);
+                        }
+
+                        foreach (var childId in childIdsToBook.Distinct())
+                        {
+                            _db.Database.ExecuteSqlCommand(
+                                "INSERT INTO JobChildren (Job_ID, Child_ID, IsDeleted) VALUES (@p0, @p1, 0)",
+                                jobId, childId);
+                        }
+
+                        foreach (var slotId in occ.SlotIds)
+                        {
+                            _db.Database.ExecuteSqlCommand(
+                                "INSERT INTO JobTimeSlot (Job_ID, Slot_ID) VALUES (@p0, @p1)",
+                                jobId, slotId);
+                        }
+
+                        _db.Database.ExecuteSqlCommand(
+                            "INSERT INTO JobInvitation (Job_ID, Sitter_ID, Status, InvitedAt) VALUES (@p0, @p1, N'Invited', SYSUTCDATETIME())",
+                            jobId, dto.SitterId);
+                    }
+
+                    string notifMsg = isSeries
+                        ? $"{parentName} invited you to a {totalOcc}-day booking request: {titleBase}"
+                        : $"{parentName} invited you to a job: {titleBase} on {seriesStart:MMM dd}";
+
+                    _db.Database.ExecuteSqlCommand(
+                        "INSERT INTO Notification (UserID, UserRole, Message, IsRead, CreatedAt, Type, IsDeleted, Job_ID) " +
+                        "VALUES (@p0, N'Sitter', @p1, 0, GETDATE(), N'InvitationReceived', 0, @p2)",
+                        dto.SitterId, notifMsg, headJobId);
+
+                    tx.Commit();
+                }
+            }
+            catch (SqlException ex) when (ex.Number == 2601 || ex.Number == 2627)
+            {
+                if (string.IsNullOrWhiteSpace(dto.ClientRequestId)) throw;
+                using (var fresh = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var existing = new JobSeriesRepository(fresh).FindByClientRequestId(dto.ClientRequestId);
+                    if (existing == null || existing.ParentId != dto.ParentId)
+                        throw new InvalidOperationException("Request id conflict. Retry with a new request id.");
+                    return new CreateJobResult
+                    {
+                        Success = true,
+                        Message = $"Duplicate request; returning original series ({existing.OccurrenceCount} bookings).",
+                        JobId = existing.HeadJobId,
+                        JobSeries_ID = existing.JobSeries_ID,
+                        SeriesCount = existing.OccurrenceCount,
+                        IdempotentReplay = true
+                    };
+                }
+            }
+
+            return new CreateJobResult
+            {
+                Success = true,
+                Message = isSeries
+                    ? $"Request created for {groupedOccurrences.Count} selected occurrence(s)."
+                    : "Job created successfully. The sitter can now accept it.",
+                JobId = headJobId,
+                JobSeries_ID = isSeries ? (int?)headJobId : null,
+                SeriesCount = groupedOccurrences.Count
+            };
+        }
+
+        public (string Message, int CancelledCount) CancelSelectedPendingJobs(CancelSelectedJobsDto dto, int currentParentId)
+        {
+            if (dto == null || dto.JobIds == null || dto.JobIds.Count == 0)
+                throw new ArgumentException("Select at least one pending request to cancel.");
+            if (currentParentId <= 0)
+                throw new UnauthorizedAccessException("Not authenticated.");
+
+            var distinctIds = dto.JobIds.Where(id => id > 0).Distinct().ToList();
+            if (distinctIds.Count == 0)
+                throw new ArgumentException("Select at least one valid request ID.");
+
+            string reason = string.IsNullOrWhiteSpace(dto.Reason)
+                ? "Cancelled by parent before acceptance"
+                : dto.Reason.Trim();
+
+            using (var tx = _db.Database.BeginTransaction())
+            {
+                var jobs = _db.Jobs
+                    .Where(j => distinctIds.Contains(j.Job_ID) && !j.IsDeleted)
+                    .ToList();
+
+                if (jobs.Count != distinctIds.Count)
+                    throw new InvalidOperationException("One or more selected requests could not be found.");
+
+                foreach (var job in jobs)
+                {
+                    if (job.Parent_ID != currentParentId)
+                        throw new UnauthorizedAccessException("You can only cancel your own pending requests.");
+
+                    if (!string.Equals(job.Status, JobStatus.Open.ToDisplayString(), StringComparison.OrdinalIgnoreCase)
+                        || job.AssignedSitter_ID.HasValue)
+                    {
+                        throw new InvalidOperationException(
+                            $"Booking on {job.JobDate:yyyy-MM-dd} is already {job.Status} and cannot be cancelled as a pending request.");
+                    }
+
+                    int acceptedCount = _db.Database.SqlQuery<int>(
+                        "SELECT COUNT(1) FROM JobInvitation WHERE Job_ID = @p0 AND Status IN ('Accepted', 'Hired')",
+                        job.Job_ID).FirstOrDefault();
+                    if (acceptedCount > 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"Request on {job.JobDate:yyyy-MM-dd} has already been accepted by a sitter and cannot be cancelled through pending-request cancellation.");
+                    }
+                }
+
+                string idCsv = string.Join(",", distinctIds);
+                _db.Database.ExecuteSqlCommand(
+                    "UPDATE Job SET Status = 'Cancelled', CancelledAt = GETUTCDATE(), CancellationReason = @p0 " +
+                    "WHERE Job_ID IN (" + idCsv + ") AND Parent_ID = @p1 AND Status = 'Open' AND IsDeleted = 0",
+                    new SqlParameter("@p0", SqlDbType.NVarChar, 500) { Value = reason },
+                    new SqlParameter("@p1", SqlDbType.Int) { Value = currentParentId });
+
+                _db.Database.ExecuteSqlCommand(
+                    "UPDATE JobInvitation SET Status = 'Cancelled', RespondedAt = SYSUTCDATETIME() " +
+                    "WHERE Job_ID IN (" + idCsv + ") AND Status = 'Invited'");
+
+                tx.Commit();
+            }
+
+            return ($"Cancelled {distinctIds.Count} selected pending request(s).", distinctIds.Count);
+        }
+
         private static bool JobSeriesTableExists()
         {
             const string sql = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'JobSeries'";
@@ -2255,4 +2949,6 @@ namespace WebApplication2.Services.Implementations
 
 
 }
+
+
 

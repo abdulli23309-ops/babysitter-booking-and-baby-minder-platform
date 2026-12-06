@@ -96,7 +96,7 @@ namespace WebApplication2.Services.Implementations
 
                     if (session != null)
                     {
-                        var jobMedia = CreateMediaDto(session.MonitorSession_ID, isParent);
+                        var jobMedia = CreateMediaDto(session.MonitorSession_ID, isParent, currentUserId);
                         PopulateMiroTalkMedia(jobMedia, ScopeCanonical, session.MonitorSession_ID, jobId, childId);
                         return jobMedia;
                     }
@@ -107,7 +107,7 @@ namespace WebApplication2.Services.Implementations
                         // job is active but has not acquired a MonitorSession.
                         // This is the same child-keyed room the parent fallback
                         // uses; job authorization above remains mandatory.
-                        var sitterMedia = CreateMediaDto(0, isParent: false);
+                        var sitterMedia = CreateMediaDto(0, isParent: false, currentUserId);
                         PopulateMiroTalkMedia(sitterMedia, ScopeIndependent, 0, 0, childId);
                         return sitterMedia;
                     }
@@ -132,21 +132,31 @@ namespace WebApplication2.Services.Implementations
                 throw new MonitoringAccessException(independentDenial);
 
             var independentSession = GetOrCreateIndependentSession(currentUserId, childId);
-            var dto = CreateMediaDto(independentSession.SessionId, isParent);
+            var dto = CreateMediaDto(independentSession.SessionId, isParent, currentUserId);
             PopulateMiroTalkMedia(dto, ScopeIndependent, independentSession.SessionId, 0, childId);
             return dto;
         }
 
-        private MonitoringMediaDto CreateMediaDto(int sessionId, bool isParent)
+        private MonitoringMediaDto CreateMediaDto(int sessionId, bool isParent, int currentUserId)
         {
             return new MonitoringMediaDto
             {
                 MonitorSessionId = sessionId,
                 Role = isParent ? "publisher" : "viewer",
-                DisplayName = isParent ? "Parent" : "Babysitter",
+                DisplayName = isParent ? ResolveParentParticipantName(currentUserId) : $"Babysitter (#{currentUserId})",
                 CanPublish = isParent,
                 Configured = false
             };
+        }
+
+        private string ResolveParentParticipantName(int parentId)
+        {
+            if (parentId <= 0) return "Parent";
+            var parent = _db.Parents.FirstOrDefault(p => p.Parent_ID == parentId && !p.IsDeleted);
+            string baseName = !string.IsNullOrWhiteSpace(parent?.FullName)
+                ? parent.FullName.Trim()
+                : (!string.IsNullOrWhiteSpace(parent?.Username) ? parent.Username.Trim() : "Parent");
+            return $"{baseName} (#{parentId})";
         }
 
         private IndependentMediaRow GetOrCreateIndependentSession(int parentId, int childId)
@@ -195,17 +205,33 @@ namespace WebApplication2.Services.Implementations
                              WHERE m.Child_ID=s.Child_ID AND m.Status='Active' AND m.IsDeleted=0
                              ORDER BY m.MonitorSession_ID DESC),0) JobId
                   FROM dbo.IndependentMonitoringSession s JOIN dbo.Child c ON c.Child_ID=s.Child_ID AND c.IsDeleted=0
-                  WHERE s.Parent_ID=@p0 AND s.Status='Active' AND s.IsDeleted=0
-                    AND EXISTS(SELECT 1 FROM dbo.ChildGuardian g WHERE g.Child_ID=s.Child_ID AND g.Parent_ID=s.Parent_ID AND g.IsDeleted=0)
+                  WHERE s.Status='Active' AND s.IsDeleted=0
+                    AND (
+                        c.Parent_ID = @p0
+                        OR EXISTS(
+                            SELECT 1 FROM dbo.ChildGuardian g
+                            WHERE g.Child_ID=s.Child_ID AND g.Parent_ID=@p0 AND g.IsDeleted=0
+                              AND (
+                                  g.IsPrimary = 1
+                                  OR g.Relation IN ('Mother', 'Father', 'CoParent', 'Parent')
+                                  OR EXISTS (
+                                      SELECT 1 FROM dbo.FamilyMember fm
+                                      INNER JOIN dbo.FamilyAccount fa ON fa.Family_ID = fm.Family_ID AND fa.IsDeleted = 0
+                                      WHERE fm.Parent_ID = @p0
+                                        AND fm.MemberRole IN ('Primary', 'CoParent')
+                                        AND fm.Status = 'Approved'
+                                        AND fm.IsDeleted = 0
+                                        AND (fa.PrimaryParent_ID = c.Parent_ID
+                                             OR EXISTS (SELECT 1 FROM dbo.ChildGuardian cg2 WHERE cg2.Child_ID = c.Child_ID AND cg2.Parent_ID = fa.PrimaryParent_ID AND cg2.IsDeleted = 0))
+                                  )
+                              )
+                        )
+                    )
                   ORDER BY s.IndependentMonitoringSession_ID DESC", parentId).FirstOrDefault();
             if (session == null) throw new KeyNotFoundException("No authorized active independent monitoring session.");
-            // Publisher on BOTH independent nodes (Phase: independent stream
-            // routing). Node 3 (/independent-monitoring) must transmit its own
-            // video back into the same room it receives from Node 1, so the
-            // parent is issued a publisher session here. The JOINING device
-            // (Node 1) receives its publisher session from
-            // GetIndependentDeviceMedia; both land in the SAME room below.
-            return BuildIndependentMedia(session, "Parent", canPublish: true);
+            // Publisher on BOTH independent nodes with a unique per-parent display name
+            // so Primary Parent and Co-Parent never collide on "Username already in use".
+            return BuildIndependentMedia(session, ResolveParentParticipantName(parentId), canPublish: true);
         }
 
         /// <summary>Issues a publisher join path only after validating the dedicated device credential.</summary>

@@ -20,6 +20,30 @@ namespace WebApplication2.DTOs
         public string Message { get; set; }
         public double? DistanceKm { get; set; }
         public DateTime? SitterLockedUntil { get; set; }
+        /// <summary>
+        /// True when the sitter matches availability but has an existing booking
+        /// conflict for one or more requested occurrences. UI should render as
+        /// disabled/unselectable. No private booking details are exposed.
+        /// </summary>
+        public bool IsCommitted { get; set; }
+        public int AvailableCount { get; set; }
+        public int BookedCount { get; set; }
+        public int UnavailableCount { get; set; }
+        public int TotalRequestedCount { get; set; }
+        public int AvailableDateCount { get; set; }
+        public int TotalRequestedDateCount { get; set; }
+        public string AvailabilitySummary { get; set; }
+        public List<DateSlotAvailabilityDto> AvailabilityBreakdown { get; set; } = new List<DateSlotAvailabilityDto>();
+    }
+
+    public class DateSlotAvailabilityDto
+    {
+        public string Date { get; set; }
+        public int SlotId { get; set; }
+        public string StartTime { get; set; }
+        public string EndTime { get; set; }
+        public string Label { get; set; }
+        public string Status { get; set; }
     }
 
     public class BidDTO
@@ -86,6 +110,9 @@ namespace WebApplication2.DTOs
         public string Gender { get; set; }
         public string PictureAddress { get; set; }
         public string SpecialRequirements { get; set; }
+
+        // Phase 2A — Tasks assigned specifically to this child (empty if legacy or none)
+        public List<string> AssignedTasks { get; set; } = new List<string>();
     }
 
     public class JobDetailsResultDto
@@ -112,6 +139,15 @@ namespace WebApplication2.DTOs
         public int? Parent_ID { get; set; }
         public double? Latitude { get; set; }
         public double? Longitude { get; set; }
+
+        // Phase 2A — Explicit task allocation version discriminator
+        // 0 = None (zero tasks / historical NULL / noncanonical empty / rejected)
+        // 1 = Legacy Flat Array (booking-level tasks)
+        // 2 = Version 2 Child-Specific Allocation
+        public int TaskAllocationVersion { get; set; }
+
+        // Phase 2A — Strongly-typed child-task allocations (empty if legacy or none)
+        public List<ChildTaskAssignmentDto> ChildTasks { get; set; } = new List<ChildTaskAssignmentDto>();
 
         // Phase 10.0 — server-authoritative task allocation for this job, as
         // stable ids chosen by the parent at booking time. Always a list:

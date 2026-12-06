@@ -198,8 +198,15 @@ namespace WebApplication2.Controllers
                 if (sitterId != ClaimsPrincipalHelper.GetUserId())
                     return Content(HttpStatusCode.Forbidden, "You can only clear your own availability.");
 
-                _availabilityService.ClearAllAvailability(sitterId);
-                return Ok(new { message = "All availability cleared." });
+                var result = _availabilityService.ClearAllAvailability(sitterId);
+                return Ok(new
+                {
+                    message = "All availability cleared.",
+                    concreteDeleted = result.ConcreteDeleted,
+                    concretePreserved = result.ConcretePreserved,
+                    recurringDeleted = result.RecurringDeleted,
+                    totalDeleted = result.TotalDeleted
+                });
             }
             catch (Exception ex)
             {
@@ -235,6 +242,12 @@ namespace WebApplication2.Controllers
 
                 if (!DateTime.TryParse(dto.StartDate, out DateTime startDate))
                     return BadRequest($"Invalid StartDate: '{dto.StartDate}'.");
+
+                if (string.IsNullOrWhiteSpace(dto.EndDate))
+                {
+                    dto.EndDate = dto.StartDate;
+                }
+
                 if (!DateTime.TryParse(dto.EndDate, out DateTime endDate))
                     return BadRequest($"Invalid EndDate: '{dto.EndDate}'.");
 

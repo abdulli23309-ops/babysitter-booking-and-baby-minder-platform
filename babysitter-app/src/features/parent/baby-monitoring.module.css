@@ -1,30 +1,43 @@
-/* Glassmorphism 2.0 & Mobile-App Standards for Baby Monitoring & Cry Alerts */
+/* Little Care — Unified Baby Monitoring Screen */
 
 .screenContainer {
   min-height: 100vh;
-  background: transparent;
-  max-width: 100vw !important; /* PHASE 9.7 - the 480px clamp lives on AppLayout .shell, not here */
+  width: 100%;
+  max-width: 100%;
   margin: 0 auto;
-  padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(112px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
+  gap: 14px;
   box-sizing: border-box;
+  overflow-x: hidden;
   font-family: var(--font-family-base, 'Plus Jakarta Sans', system-ui, sans-serif);
-  position: relative;
+  color: var(--color-text, #1E293B);
 }
 
-/* Header */
+/* Top Navigation Bar */
 .topNav {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: var(--space-4, 16px) var(--space-4, 16px) var(--space-2, 8px);
+  gap: 12px;
+  padding: 14px 16px 4px;
+}
+
+.pageTitle {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--color-text, #1E293B);
 }
 
 .iconBtn {
-  background: var(--color-surface, #ffffff);
-  border: 1px solid var(--color-border, #E2E8F0);
-  border-radius: var(--radius-full, 9999px);
+  appearance: none;
+  -webkit-appearance: none;
+  background: var(--color-surface, #FFFFFF);
+  border: 1px solid var(--color-border-subtle, #E2E8F0);
+  border-radius: 9999px;
   width: 40px;
   height: 40px;
   display: flex;
@@ -32,43 +45,641 @@
   justify-content: center;
   cursor: pointer;
   color: var(--color-text, #1E293B);
-  box-shadow: var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.05));
-  transition: transform var(--transition-fast, 150ms ease), background var(--transition-fast, 150ms ease);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+  transition: transform 150ms ease, background 150ms ease;
 }
 
 .iconBtn:hover {
   transform: translateY(-1px);
-  background: var(--color-surface-hover, #F8FAFC);
+  background: #F8FAFC;
 }
 
 .iconBtn:active {
   transform: scale(0.96);
 }
 
-.pageTitle {
+.iconBtn:focus-visible {
+  outline: 2px solid var(--color-primary, #E8622A);
+  outline-offset: 2px;
+}
+
+/* Shared Card Surface */
+.card {
+  margin: 0 16px;
+  padding: 16px;
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid var(--color-border-subtle, #E2E8F0);
+  box-shadow: 0 4px 18px rgba(15, 23, 42, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cardHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cardEyebrow {
   margin: 0;
-  font-size: var(--font-size-lg, 18px);
-  font-weight: var(--font-weight-bold, 700);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-text-muted, #64748B);
+}
+
+.cardTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
   color: var(--color-text, #1E293B);
 }
 
-/* Live Header Status Badge */
-@keyframes liveBeaconPulse {
-  0% {
-    transform: scale(0.95);
-    box-shadow: 0 0 0 0 rgb(var(--danger-rgb) / 0.7);
+.cardBody {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--color-text-muted, #64748B);
+}
+
+/* Status Pills & Badges */
+.statusBadge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: #F1F5F9;
+  color: #475569;
+}
+
+.statusDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.statusBadge[data-state='active'] {
+  background: #DCFCE7;
+  color: #166534;
+}
+
+.statusBadge[data-state='paused'] {
+  background: #FEF3C7;
+  color: #92400E;
+}
+
+.statusBadge[data-state='configuring'] {
+  background: #DBEAFE;
+  color: #1E40AF;
+}
+
+.statusBadge[data-state='waiting'] {
+  background: #FFEDD5;
+  color: #9A3412;
+}
+
+.statusBadge[data-state='disconnected'] {
+  background: #FEF3C7;
+  color: #92400E;
+}
+
+/* Overview Summary Grid */
+.overviewGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.overviewItem {
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: #FFF7F3;
+  border: 1px solid #FDE4D8;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.overviewItemLabel {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-muted, #64748B);
+}
+
+.overviewItemValue {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--color-text, #1E293B);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Child Selector */
+.childRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.childAvatar {
+  width: 42px;
+  height: 42px;
+  border-radius: 9999px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #FDBA74, #E8622A);
+  color: #FFFFFF;
+  font-size: 16px;
+  font-weight: 800;
+  overflow: hidden;
+}
+
+.childAvatarImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.childMeta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.childName {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--color-text, #1E293B);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.childSub {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--color-text-muted, #64748B);
+}
+
+.childPills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.childChip {
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 8px 14px;
+  border-radius: 9999px;
+  border: 1px solid #E2E8F0;
+  background: #F8FAFC;
+  color: #334155;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 150ms ease;
+}
+
+.childChip:hover:not(:disabled) {
+  border-color: #FDBA74;
+  background: #FFF7ED;
+}
+
+.childChip[data-selected='true'] {
+  background: var(--color-primary, #E8622A);
+  border-color: var(--color-primary, #E8622A);
+  color: #FFFFFF;
+  box-shadow: 0 3px 10px rgba(232, 98, 42, 0.22);
+}
+
+/* Live Video / Media Stage */
+.stageWrapper {
+  margin: 0 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sourceSwitcher {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 4px;
+  border-radius: 14px;
+  background: #F1F5F9;
+}
+
+.sourceBtn {
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  color: #475569;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 150ms ease;
+}
+
+.sourceBtn[data-active='true'] {
+  background: #FFFFFF;
+  color: var(--color-primary, #E8622A);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.stageFrame {
+  width: 100%;
+  border-radius: 20px;
+  overflow: hidden;
+  border: 1px solid var(--color-border-subtle, #E2E8F0);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+  background: #0F172A;
+}
+
+.stageFrame[data-live='true'] {
+  aspect-ratio: 16 / 9;
+}
+
+.stageFrame[data-live='false'] {
+  min-height: 170px;
+  max-height: 240px;
+}
+
+.stageFrame > * {
+  width: 100%;
+  height: 100%;
+}
+
+/* Info Rows inside Capability Cards */
+.infoList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+}
+
+.infoRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.infoLabel {
+  color: var(--color-text-muted, #64748B);
+  font-weight: 500;
+}
+
+.infoValue {
+  color: var(--color-text, #1E293B);
+  font-weight: 700;
+  text-align: right;
+}
+
+/* Styled Buttons (no browser defaults) */
+.primaryBtn {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  min-height: 46px;
+  padding: 12px 18px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--color-primary, #E8622A);
+  color: #FFFFFF;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-shadow: 0 4px 14px rgba(232, 98, 42, 0.24);
+  transition: background 150ms ease, transform 150ms ease;
+}
+
+.primaryBtn:hover:not(:disabled) {
+  background: var(--color-primary-hover, #D45520);
+}
+
+.primaryBtn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.primaryBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.secondaryBtn {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: 9999px;
+  border: 1px solid #CBD5E1;
+  background: #FFFFFF;
+  color: var(--color-text, #1E293B);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.secondaryBtn:hover:not(:disabled) {
+  background: #F8FAFC;
+  border-color: #94A3B8;
+}
+
+.secondaryBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.dangerBtn {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  min-height: 52px;
+  padding: 14px 18px;
+  border-radius: 9999px;
+  border: 0;
+  background: var(--color-primary, #E8622A);
+  color: #FFFFFF;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 800;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-shadow: 0 4px 16px rgba(232, 98, 42, 0.30);
+  transition: background 150ms ease, transform 150ms ease, box-shadow 150ms ease;
+}
+
+.dangerBtn:hover:not(:disabled) {
+  background: var(--color-primary-hover, #D45520);
+  box-shadow: 0 6px 20px rgba(232, 98, 42, 0.40);
+  transform: translateY(-1px);
+}
+
+.dangerBtn:active:not(:disabled) {
+  transform: scale(0.98);
+  box-shadow: 0 2px 8px rgba(232, 98, 42, 0.20);
+}
+
+.dangerBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* Pairing PIN Display & Instructions */
+.pairingBox {
+  padding: 14px;
+  border-radius: 16px;
+  background: #FFF7ED;
+  border: 1.5px dashed var(--color-primary, #E8622A);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.pairingLabel {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #9A3412;
+}
+
+.pairingCode {
+  display: block;
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: 0.18em;
+  color: #7C2D12;
+  user-select: all;
+}
+
+.pairingHint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #9A3412;
+}
+
+.inlineLink {
+  color: var(--color-primary, #E8622A);
+  font-weight: 700;
+  text-decoration: underline;
+}
+
+/* Alerts & Feedback */
+.errorBanner {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #FEF2F2;
+  border: 1px solid #FECACA;
+  color: #991B1B;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.noteBanner {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  color: #475569;
+  font-size: 13px;
+}
+
+.incidentCard {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 14px;
+  background: #FEF2F2;
+  border: 1px solid #FECACA;
+  color: #991B1B;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.incidentText {
+  margin: 0;
+}
+
+.resolveBtn {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  padding: 7px 12px;
+  border-radius: 9999px;
+  border: 0;
+  background: #B91C1C;
+  color: #FFFFFF;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+/* Recorded Feeding History */
+.recordedSection {
+  margin: 4px 16px 0;
+  padding-top: 14px;
+  border-top: 1px solid #E2E8F0;
+}
+
+.recordedSectionEyebrow {
+  margin: 0 0 8px 2px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #64748B;
+}
+
+/* End Monitoring confirmation dialog */
+.confirmOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+.confirmCard {
+  width: 100%;
+  max-width: 340px;
+  padding: 20px 18px;
+  border-radius: 20px;
+  background: var(--color-surface, #FFFFFF);
+  border: 1px solid var(--color-border-subtle, #E2E8F0);
+  box-shadow: 0 20px 40px rgba(15, 23, 42, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.confirmTitle {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 800;
+  color: var(--color-text, #1E293B);
+  letter-spacing: -0.01em;
+}
+
+.confirmBody {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--color-text-secondary, #5A6072);
+}
+
+.confirmActions {
+  display: flex;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.confirmCancelBtn {
+  flex: 1;
+  min-height: 46px;
+  padding: 12px 16px;
+  border-radius: 9999px;
+  border: 1px solid #CBD5E1;
+  background: #FFFFFF;
+  color: var(--color-text, #1E293B);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.confirmCancelBtn:hover:not(:disabled) {
+  background: #F8FAFC;
+  border-color: #94A3B8;
+}
+
+.confirmCancelBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+@media (max-width: 360px) {
+  .card,
+  .stageWrapper,
+  .recordedSection {
+    margin-left: 12px;
+    margin-right: 12px;
   }
-  70% {
-    transform: scale(1.05);
-    box-shadow: 0 0 0 8px rgb(var(--danger-rgb) / 0);
-  }
-  100% {
-    transform: scale(0.95);
-    box-shadow: 0 0 0 0 rgb(var(--danger-rgb) / 0);
+
+  .overviewGrid {
+    grid-template-columns: 1fr;
   }
 }
 
-/* 16:9 Glassmorphic Camera Feed Frame */
+/* Preserved classes consumed by ChildCryAlertScreen.jsx */
+@keyframes bellRing {
+  0%, 100% { transform: rotate(0deg); }
+  15% { transform: rotate(12deg); }
+  30% { transform: rotate(-10deg); }
+  45% { transform: rotate(6deg); }
+  60% { transform: rotate(-4deg); }
+  75% { transform: rotate(0deg); }
+}
+
 .cameraFrame {
   margin: 0 var(--space-4, 16px);
   border-radius: var(--radius-2xl, 20px);
@@ -81,356 +692,6 @@
   border: 1px solid var(--glass-border);
 }
 
-/* Environmental Overlays */
-/* Hardware Controls Row */
-/* ============================================================
-   PHASE 9.3 - THE CINEMATIC STAGE (Screen 3, the parent's hub)
-
-   PHASE 9.3 REVISION - this block previously painted the whole screen with a
-   deep-navy radial gradient (#101A33 / #070B16 / #04060C). That produced the
-   reported "giant dark rectangle sitting uncomfortably above a lavender End
-   Session card": a dark stage, a dark feed card and a light dock, with no
-   shared surface between them.
-
-   The screen is now a SINGLE continuous light surface:
-
-     top header  ─┐
-                  ├── one warm off-white background, no seams
-     video card  ─┤
-                  │
-     control dock ┘
-
-   Only the VIDEO CARD stays dark (see monitoring-media.module.css for why), and
-   it is now a rounded, softly elevated card sitting ON the light surface rather
-   than a full-bleed black window.
-   ============================================================ */
-.cinemaStage {
-  position: relative;
-  width: 100%;
-  height: 50dvh;
-  min-height: 300px;
-  max-height: 560px;
-  background: transparent;
-  color: var(--color-text, #1A1D2E);
-}
-
-/* A very soft warm wash at the top, matching the nursery screen, so the two
-   media screens feel like siblings rather than different products. */
-.cinemaStage::before {
-  content: none;
-}
-
-/* The feed itself: centred on the light surface with breathing room, so the
-   dark video card reads as a distinct, intentional card. */
-.cinemaFeed {
-  position: relative;
-  z-index: 1;
-  display: grid;
-  place-items: center;
-  height: 100%;
-  padding: 10px 14px 8px;
-}
-
-.cinemaFeed > * {
-  width: 100%;
-  height: 100%;
-  align-content: stretch;
-  grid-template-rows: minmax(0, 1fr) auto;
-}
-
-.cinemaFeed > * > div:first-child {
-  height: 100%;
-  min-height: 0;
-  aspect-ratio: auto;
-}
-
-/* --- The PiP slot -------------------------------------------------------- */
-/*
-   Positioned and shaped exactly like a camera tile would be, so that when CR-01
-   lands and this device is granted a publisher role, a local <video> preview
-   drops into this slot with no layout change.
-
-   It is NOT a camera preview. It carries real, server-derived facts instead. The
-   label says "Room" rather than "You" precisely so it is never mistaken for a
-   self-view - showing a face-shaped tile with no face in it is the kind of
-   dishonesty this project has removed everywhere else.
-*/
-.pipTile {
-  position: relative;
-  width: auto;
-  min-width: 0;
-  z-index: 1;
-  padding: 12px 13px 13px;
-  border-radius: 18px;
-
-  /* PHASE 9.3 - light frosted glass on the app's own surface. The previous dark
-     navy glass only made sense against the dark stage it was designed for; once
-     the stage is light, a dark tile reads as a hole in the page. */
-  background: rgba(255, 255, 255, 0.72);
-  border: 1px solid var(--color-border-subtle, #E2E8F0);
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
-  box-shadow: 0 8px 24px rgba(26, 29, 46, 0.12);
-
-  color: var(--color-text, #1A1D2E);
-  font-family: var(--font-family-base, 'Plus Jakarta Sans', system-ui, sans-serif);
-  pointer-events: none;
-}
-
-.pipHeader {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 7px;
-}
-
-/* Small-caps eyebrow: the same "this is a label, not a title" treatment used by
-   the Screen 1 badge. */
-.pipLabel {
-  font-size: 0.6rem;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--color-text-tertiary, #8A93A6);
-}
-
-.pipDot {
-  width: 6px;
-  height: 6px;
-  flex: none;
-  border-radius: 50%;
-  background: #64748B;
-}
-
-.pipDot[data-live='true'] {
-  background: #10B981;
-  box-shadow: 0 0 8px 1px rgba(16, 185, 129, 0.7);
-}
-
-.pipName {
-  margin: 0;
-  font-size: 0.92rem;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  line-height: 1.2;
-  /* A long child name must not push the tile wider than its slot. */
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pipMeta {
-  margin: 3px 0 0;
-  font-size: 0.68rem;
-  color: var(--color-text-tertiary, #8A93A6);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* The dock must sit ABOVE the PiP tile or the tile becomes untappable. Once the
-   dock is a sibling in the same stacking context, lifting it here is enough. */
-@media (max-width: 420px) {
-  .pipTile {
-    padding: 10px 11px 11px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .pipDot[data-live='true'] { animation: none; }
-}
-
-@media (max-width: 360px) {
-  .pipTile { width: 96px; }
-  .pipName { font-size: 0.85rem; }
-}
-
-/* ============================================================
-   PHASE 9.2 - THE UNIFIED CONTROL DOCK
-   The old design put a full-width red "Exit monitoring" button in the main
-   column, directly beneath the status text, where it read as the primary action
-   of the screen. It is not: during a sitting, the only primary action is watching
-   the baby.
-
-   The dock parks just above the bottom navigation. It carries only the two
-   PUBLISHER toggles - which exist only for a participant the SERVER granted
-   publishing to, so a viewer never sees them - and the "End session" pill on the
-   right.
-
-   It is `position: sticky` rather than `fixed` on purpose. A fixed bar would have
-   to hard-code the bottom-nav height to avoid covering it and would float over the
-   content at all times; a sticky bar participates in the scroll container and
-   settles into the gap the bottom nav already leaves.
-   ============================================================ */
-.controlDock {
-  position: sticky;
-  bottom: calc(72px + env(safe-area-inset-bottom, 0px));
-  z-index: 50;
-
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-2);
-
-  margin-top: var(--space-4);
-  padding: var(--space-2) 0 var(--space-3);
-}
-
-/* --- Publisher toggles (camera / mic) ----------------------------------- */
-.dockToggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 46px;
-  height: 46px;
-  flex: none;
-  padding: 0;
-  border: 1px solid var(--color-border, #E2E8F0);
-  border-radius: var(--radius-full);
-  background: var(--color-surface, #FFFFFF);
-  color: var(--color-text, #1E293B);
-  cursor: pointer;
-  transition: background 160ms ease, border-color 160ms ease, transform 140ms ease;
-}
-
-.dockToggle:hover {
-  border-color: rgba(34, 211, 238, 0.5);
-  background: rgba(34, 211, 238, 0.08);
-}
-
-.dockToggle:active { transform: scale(0.94); }
-
-.dockToggle:focus-visible {
-  outline: 2px solid #22D3EE;
-  outline-offset: 3px;
-}
-
-/* "Off" is carried by colour AND by the aria-pressed state exposed to
-   assistive tech, never by colour alone. */
-.dockToggle[data-on='false'] {
-  background: rgba(248, 113, 113, 0.12);
-  border-color: rgba(248, 113, 113, 0.42);
-  color: var(--color-error, #DC2626);
-}
-
-.dockToggle:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-/* --- "End session" ------------------------------------------------------- */
-/* MUTED CORAL, not saturated red. It must be reachable one-handed without being
-   the loudest element on a screen whose job is a calm night-time feed. */
-.dockEndButton {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: 12px 20px;
-  border: 1px solid rgba(248, 113, 113, 0.38);
-  border-radius: var(--radius-full);
-  background: rgba(248, 113, 113, 0.12);
-  color: var(--color-error, #DC2626);
-  font: inherit;
-  font-size: var(--font-size-sm);
-  font-weight: var(--font-weight-semibold);
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 160ms ease, border-color 160ms ease, transform 140ms ease;
-}
-
-.dockEndButton:hover {
-  background: rgba(248, 113, 113, 0.2);
-  border-color: rgba(248, 113, 113, 0.62);
-}
-
-.dockEndButton:active { transform: scale(0.97); }
-
-.dockEndButton:focus-visible {
-  outline: 2px solid #F87171;
-  outline-offset: 3px;
-}
-
-.dockEndButton svg { flex: none; }
-
-.controlsRow {
-  position: sticky;
-  bottom: calc(170px + env(safe-area-inset-bottom, 0px));
-  z-index: 50;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  padding: 10px 72px 10px 16px;
-  border-top: 1px solid var(--color-border-subtle);
-  background: var(--color-surface);
-}
-
-.exitButton {
-  width: 100%;
-  max-width: 400px;
-  min-height: 48px;
-  padding: 14px;
-  border: 0;
-  border-radius: 12px;
-  background: var(--color-error);
-  color: #fff;
-  box-shadow: var(--shadow-sm);
-  font: inherit;
-  font-weight: 600;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  cursor: pointer;
-}
-
-.exitButton:focus-visible {
-  outline: 3px solid rgb(var(--danger-rgb) / 0.28);
-  outline-offset: 2px;
-}
-
-.controlBtnDefault {
-  background: var(--color-surface, #ffffff);
-  color: var(--color-text, #1E293B);
-  border: 1px solid var(--color-border, #E2E8F0);
-}
-
-.controlBtnDefault:hover {
-  background: var(--color-surface-hover, #F8FAFC);
-  transform: translateY(-2px);
-}
-
-.controlBtnPrimary {
-  background: var(--color-primary, #E8622A);
-  color: var(--color-text-inverse);
-  box-shadow: 0 4px 16px rgb(var(--primary-rgb) / 0.35);
-}
-
-.controlBtnPrimary:hover {
-  background: var(--color-primary-dark, #C24D1B);
-  transform: translateY(-2px);
-}
-
-.controlBtnDanger {
-  background: var(--color-danger);
-  color: var(--color-text-inverse);
-  box-shadow: 0 4px 16px rgb(var(--danger-rgb) / 0.35);
-}
-
-.controlBtnDanger:hover {
-  background: var(--color-danger-strong);
-  transform: translateY(-2px);
-}
-
-.controlLabel {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.5px;
-  color: var(--color-text-secondary, #475569);
-  text-transform: uppercase;
-}
-
-/* Alert Screen Styles */
 .alertCard {
   background: var(--color-surface, #ffffff);
   border-radius: var(--radius-2xl, 20px);
@@ -454,13 +715,6 @@
   animation: bellRing 2.2s infinite ease-in-out;
 }
 
-@keyframes bellRing {
-  0%, 100% { transform: rotate(0); }
-  10%, 30% { transform: rotate(-12deg); }
-  20%, 40% { transform: rotate(12deg); }
-  50% { transform: rotate(0); }
-}
-
 .alertHeadline {
   margin: 0 0 6px;
   font-weight: var(--font-weight-extrabold, 800);
@@ -480,318 +734,3 @@
   color: var(--color-primary, #E8622A);
   font-weight: var(--font-weight-bold, 700);
 }
-
-/* =====================================================================
-   PHASE 8 - monitoring status / controls added to this screen.
-   Appended (existing rules above untouched) and built only from the existing
-   design tokens so light and dark themes both work. Mobile-first: full width
-   on phones, wraps instead of scrolling, 48px touch targets.
-   ===================================================================== */
-
-.monitorNote {
-  margin: 0 0 12px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--color-bg-subtle, rgba(0, 0, 0, 0.03));
-  color: var(--color-text-muted, #666);
-  font-size: 0.85rem;
-  overflow-wrap: anywhere;
-}
-
-.monitorError {
-  margin: 0 0 12px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--color-danger-tint, #fef2f2);
-  border: 1px solid var(--color-danger-border-strong, #fecaca);
-  color: var(--color-text, #111);
-  font-size: 0.85rem;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.startMonitorBtn {
-  width: 100%;
-  min-height: 48px;
-  margin: 0 0 12px;
-  border-radius: 12px;
-  border: none;
-  background: var(--color-primary, #4f6ef7);
-  color: var(--color-text-inverse, #fff);
-  font-size: 0.95rem;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.startMonitorBtn:focus-visible {
-  outline: 3px solid var(--color-primary, #4f6ef7);
-  outline-offset: 2px;
-}
-
-.startMonitorBtn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-
-
-/* =====================================================================
-   PHASE 12 - child identity header.
-
-   Replaces the old "LIVE" pill + "Nursery - HD 1080p" subtitle. A parent
-   opening this screen first needs to confirm they are looking at the right
-   child, so the header states exactly that and nothing else. All media truth
-   lives in MonitoringMediaPanel, which renders it once and consistently.
-   ===================================================================== */
-.childHeader {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  margin-bottom: var(--space-4);
-}
-
-/* PHASE 9.4 - perfect circle, soft background, flex-centred initial. The
-   decorative 44px touch-target note no longer applies: this is not an
-   interactive control, and the header avatar is specified at 40px. */
-.childAvatar {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  flex: none;
-  border-radius: 50%;
-  background: var(--color-primary-soft);
-  color: var(--color-primary);
-  font-size: 16px;
-  font-weight: var(--font-weight-bold);
-  line-height: 1;
-}
-
-/* PHASE 9.9 - avatar hydration: the DB photo fills the 40px circle exactly
-   (cover crop, circular mask). Rendered only when the URL exists and loads,
-   so the centred initial above stays the honest fallback. */
-.childAvatarImg {
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  object-fit: cover;
-  display: block;
-}
-
-.childHeaderText {
-  display: flex;
-  flex-direction: column;
-  /* gap 2px keeps the label tight under the name without extra margins. */
-  gap: 2px;
-  min-width: 0;
-}
-
-.childHeaderLabel {
-  font-size: var(--font-size-xs);
-  font-weight: var(--font-weight-semibold);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--color-text-muted);
-}
-
-.childHeaderName {
-  font-size: var(--font-size-lg);
-  font-weight: var(--font-weight-bold);
-  line-height: var(--line-height-tight);
-  color: var(--color-text);
-  /* PHASE 9.4 - never wrap: the name ellipses instead of crowding the
-     avatar or the trailing text. */
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.controlPanel {
-  display: grid;
-  gap: var(--space-4);
-  margin: 0 14px 20px;
-  padding: 18px;
-  border-radius: 24px;
-  background: rgba(255, 255, 255, 0.78);
-  box-shadow: 0 4px 24px rgba(232, 98, 42, 0.05);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-}
-
-.controlTitle {
-  margin: 0;
-  color: var(--color-text);
-  font-size: var(--font-size-md);
-  font-weight: var(--font-weight-bold);
-}
-
-.controlsGrid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-3);
-}
-
-.controlsGrid .pipTile {
-  grid-column: 1 / -1;
-  pointer-events: auto;
-}
-
-.controlFact {
-  display: grid;
-  align-content: center;
-  gap: 5px;
-  min-width: 0;
-  min-height: 72px;
-  padding: 12px;
-  border-radius: 16px;
-  background: rgba(255, 245, 238, 0.72);
-}
-
-.factLabel {
-  color: var(--color-text-muted);
-  font-size: var(--font-size-xs);
-  font-weight: var(--font-weight-semibold);
-}
-
-.factValue {
-  color: var(--color-text);
-  font-size: var(--font-size-sm);
-  font-weight: var(--font-weight-semibold);
-  overflow-wrap: anywhere;
-}
-
-.sitterAction {
-  margin: 0;
-}
-
-.dockEndButton {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-2);
-  width: 100%;
-  min-height: 56px;
-  padding: 14px 20px;
-  border: 0;
-  border-radius: var(--radius-full);
-  background: var(--color-primary);
-  color: var(--color-text-inverse);
-  box-shadow: 0 4px 24px rgba(232, 98, 42, 0.16);
-  font: inherit;
-  font-weight: var(--font-weight-bold);
-  cursor: pointer;
-  transition: background var(--transition-base), transform var(--transition-base);
-}
-
-.dockEndButton:hover:not(:disabled) {
-  background: var(--color-primary-hover);
-}
-
-.dockEndButton:active:not(:disabled) {
-  transform: scale(0.98);
-}
-
-.dockEndButton:disabled {
-  opacity: 0.65;
-  cursor: progress;
-}
-
-.dockEndButton:focus-visible {
-  outline: 2px solid var(--color-primary);
-  outline-offset: 3px;
-}
-
-.dockEndButton svg {
-  flex: none;
-}
-
-@media (max-width: 360px) {
-  .controlPanel {
-    margin-right: 10px;
-    margin-left: 10px;
-    padding: 14px;
-  }
-
-  .cinemaStage {
-    min-height: 270px;
-  }
-}
-
-/* ============================================================================
-   PHASE 3 - THE LIVE / RECORDED SEPARATION (mandate D)
-
-   The live feed ends; this block begins. A hairline rule plus a small-caps
-   eyebrow ("What has been recorded") is the ONLY thing bridging them, so
-   "what is happening now" and "what has been recorded" can never be mistaken
-   for each other. Component-scoped palette only (#0B132B/#06B6D4 family) -
-   tokens.css is untouched.
-   ========================================================================== */
-.recordedSection {
-  --feed-cyan: #06B6D4;
-
-  margin: 20px 14px 4px;
-  padding-top: 16px;
-  border-top: 1px solid rgba(148, 163, 184, 0.18);
-  position: relative;
-}
-
-.recordedSection::before {
-  content: '';
-  position: absolute;
-  top: -1px;
-  left: 0;
-  width: 84px;
-  height: 1px;
-  background: var(--feed-cyan);
-}
-
-.recordedSectionEyebrow {
-  margin: 0 0 4px 2px;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.2em;
-  text-transform: uppercase;
-  color: #64748B;
-}
-
-/* ===== PHASE 9.7 — FORCED OVERFLOW OVERRIDES (LAST WORD IN THIS FILE) =====
-   Applied with !important + final source order so they win every tie against
-   upstream component rules:
-   - .screenContainer: never wider than the viewport (kills the horizontal
-     bleed past the 480px shell; the clamp itself lives on AppLayout .shell);
-   - .controlsGrid: forced flex + wrap so fact tiles/side tiles can wrap instead
-     of forcing the 9.4 dock row wider than the viewport;
-   - .pipTile: full-width in the flex flow (the old grid-column: 1 / -1 does not
-     apply inside a flex container);
-   - .controlFact: honest 2-column split (row) with guaranteed min/max caps.
-   NOTE: .controlFact's width:100% is inert as a flex main size (flex-basis
-   governs) but is included as the mandated belt-and-braces cap for column
-   contexts. */
-.screenContainer {
-  width: 100% !important;
-  max-width: 100vw !important;
-  box-sizing: border-box !important;
-  overflow-x: hidden !important;
-  margin-right: 0 !important;
-}
-
-.controlsGrid {
-  display: flex !important;
-  flex-wrap: wrap !important;
-  gap: var(--space-3) !important;
-}
-
-.controlsGrid .pipTile {
-  flex-basis: 100% !important;
-  width: 100% !important;
-}
-
-.controlFact {
-  width: 100% !important;
-  max-width: 100% !important;
-  box-sizing: border-box !important;
-  flex: 1 1 calc(50% - 6px) !important;
-  margin-right: 0 !important;
-}
-

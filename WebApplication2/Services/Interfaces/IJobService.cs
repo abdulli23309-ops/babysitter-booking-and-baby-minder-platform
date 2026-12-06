@@ -35,5 +35,27 @@ namespace WebApplication2.Services.Interfaces
         /// controller can return 403 rather than leak arbitrary series.
         /// </summary>
         IEnumerable<SeriesSiblingDto> GetSeriesJobs(int seriesId, int currentUserId, string currentRole);
+
+        (string Message, int CancelledCount) CancelSelectedPendingJobs(CancelSelectedJobsDto dto, int currentParentId);
+
+        /// <summary>
+        /// Reads the current task allocation for a job the parent owns.
+        /// </summary>
+        JobDetailsResultDto GetJobTasks(int jobId, int parentId);
+
+        /// <summary>
+        /// Surgically updates the task allocation for one child on an active job.
+        /// Reads current JSON, modifies only the affected child's entry, and
+        /// re-serializes. Never touches another child's tasks and never loses
+        /// the V1/V2 discriminator. Returns the updated JobDetailsResultDto.
+        /// </summary>
+        JobDetailsResultDto UpdateChildTasks(int jobId, int parentId, int childId, IEnumerable<string> requestedTasks);
+
+        /// <summary>
+        /// Removes all tasks for a specific child on an active job by clearing
+        /// that child's task list (surgically — other children are untouched).
+        /// Returns the updated JobDetailsResultDto.
+        /// </summary>
+        JobDetailsResultDto RemoveChildTasks(int jobId, int parentId, int childId);
     }
 }

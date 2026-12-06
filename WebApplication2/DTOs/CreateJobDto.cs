@@ -1,10 +1,16 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Web;
 
 namespace WebApplication2.DTOs
 {
+    public class ChildTaskAssignmentDto
+    {
+        public int ChildId { get; set; }
+        public List<string> Tasks { get; set; } = new List<string>();
+    }
+
     public class CreateJobDto
     {
                 public int ParentId { get; set; }
@@ -29,10 +35,19 @@ namespace WebApplication2.DTOs
         public string EndDate { get; set; }              // 'YYYY-MM-DD' (only for series)
         public List<string> SelectedDays { get; set; }   // ['Mon','Tue',...]
 
+        // Partial / independent-slot booking: explicit per-date slot selections.
+        public List<SelectedOccurrenceDto> SelectedOccurrences { get; set; }
+        public List<int> SlotIds { get; set; }
+
+        // Phase 2A — Authoritative child-specific task allocation.
+        // When non-null, this is the exclusive source of truth for task allocation.
+        public List<ChildTaskAssignmentDto> ChildTasks { get; set; }
+
         // Phase 10.0 — "Today's Required Tasks": stable ids chosen by the parent
         // at booking time (e.g. ["bottle-feeding","diaper-change"]). Validated
         // server-side against AssignedTaskCatalog before persistence. Optional:
-        // absent/null/empty means the booking requests zero tasks.
+        // absent/null/empty means the booking requests zero tasks. Used ONLY when
+        // ChildTasks is null.
         public List<string> AssignedTasks { get; set; }
 
         // Phase 1A - idempotency key for SERIES creation. One GUID per logical
@@ -65,6 +80,27 @@ namespace WebApplication2.DTOs
     {
         public TimeSpan? StartTime { get; set; }
         public TimeSpan? EndTime { get; set; }
+    }
+
+    public class SelectedOccurrenceDto
+    {
+        public DateTime Date { get; set; }
+        public List<int> SlotIds { get; set; } = new List<int>();
+    }
+
+    public class CancelSelectedJobsDto
+    {
+        public List<int> JobIds { get; set; } = new List<int>();
+        public string Reason { get; set; }
+    }
+
+    /// <summary>
+    /// Request to upsert (add/replace) tasks for a specific child on an active job.
+    /// </summary>
+    public class UpdateChildTasksDto
+    {
+        public int ChildId { get; set; }
+        public List<string> Tasks { get; set; } = new List<string>();
     }
 
     public class TerminateSeriesDto

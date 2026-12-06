@@ -1,5 +1,7 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
+using System.Data;
+using System.Data.SqlClient;
 using System.Data.Entity;
 using System.Linq;
 using WebApplication2.DTOs;
@@ -37,12 +39,12 @@ namespace WebApplication2.Services.Implementations
         /// CreatedAt uses server local time to match the documented
         /// NotificationService.DateTime.Now convention.
         /// </summary>
-        private void InsertNotification(int userId, string userRole, string message, string type)
+        private void InsertNotification(int userId, string userRole, string message, string type, int? jobId = null)
         {
             _db.Database.ExecuteSqlCommand(
-                "INSERT INTO Notification (UserID, UserRole, Message, IsRead, CreatedAt, Type, IsDeleted) " +
-                "VALUES (@p0, @p1, @p2, 0, GETDATE(), @p3, 0)",
-                userId, userRole, message, type);
+                "INSERT INTO Notification (UserID, UserRole, Message, IsRead, CreatedAt, Type, IsDeleted, Job_ID) " +
+                "VALUES (@p0, @p1, @p2, 0, GETDATE(), @p3, 0, @p4)",
+                userId, userRole, message, type, (object)jobId ?? DBNull.Value);
         }
 
         // ------------------------------------------------------------------
@@ -320,6 +322,32 @@ namespace WebApplication2.Services.Implementations
                 }
             }
 
+            // 5) Time slots grouped by job id so sitter sees exact periods per occurrence
+            var slotsByJob = new Dictionary<int, List<int>>();
+            var timeSummaryByJob = new Dictionary<int, string>();
+            foreach (var chunk in Chunk(jobIds, 1000))
+            {
+                var slotRows = _db.Database.SqlQuery<JobSlotRow>(
+                    "SELECT jts.Job_ID, ts.Slot_ID, ts.StartTime, ts.EndTime " +
+                    "FROM JobTimeSlot jts INNER JOIN TimeSlot ts ON ts.Slot_ID = jts.Slot_ID " +
+                    "WHERE jts.Job_ID IN (" + InClause(chunk, 0) + ") AND ts.IsDeleted = 0 " +
+                    "ORDER BY ts.StartTime",
+                    chunk.Cast<object>().ToArray()).ToList();
+
+                foreach (var sr in slotRows)
+                {
+                    if (!slotsByJob.TryGetValue(sr.Job_ID, out var sids))
+                        slotsByJob[sr.Job_ID] = sids = new List<int>();
+                    sids.Add(sr.Slot_ID);
+
+                    var label = $"{sr.StartTime:hh\\:mm}–{sr.EndTime:hh\\:mm}";
+                    if (!timeSummaryByJob.TryGetValue(sr.Job_ID, out var existingSummary))
+                        timeSummaryByJob[sr.Job_ID] = label;
+                    else
+                        timeSummaryByJob[sr.Job_ID] = existingSummary + ", " + label;
+                }
+            }
+
 
             var result = new List<SitterInvitationItemDto>();
             foreach (var r in rows)
@@ -385,6 +413,11 @@ namespace WebApplication2.Services.Implementations
                     List<JobChildDTO> children;
                     item.Children = childrenByJob.TryGetValue(item.Job_ID, out children)
                         ? children : new List<JobChildDTO>();
+
+                    if (slotsByJob.TryGetValue(item.Job_ID, out var sids))
+                        item.SlotIds = sids;
+                    if (timeSummaryByJob.TryGetValue(item.Job_ID, out var tsSummary))
+                        item.TimeSummary = tsSummary;
                 }
 
                 result.Add(item);
@@ -411,54 +444,117 @@ namespace WebApplication2.Services.Implementations
             if (!inv.Job_ID.HasValue)
                 return Fail("Job no longer available.");
 
-            var job = _db.Jobs.FirstOrDefault(j => j.Job_ID == inv.Job_ID.Value && !j.IsDeleted);
-            if (job == null)
-                return Fail("Job no longer available.");
+            var helper = new BookingConsistencyHelper(_db);
+            int rejectedCompeting = 0;
 
-            if (job.Status != JobStatus.Open.ToDisplayString())
-                return Fail("This job was already assigned.");
-
-            var requiredSlots = _db.JobTimeSlots
-                .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
-                .Select(js => js.Slot_ID.Value)
-                .ToList();
-
-            if (HasConflict(currentSitterId, job.JobDate, requiredSlots))
-                return Fail("You already have another booking at this time.");
-
-            // Phase A (post-demo fix): the accept below cascades to EVERY
-            // invitation of this sitter in the series, so the conflict check
-            // must cover every OPEN sibling date — not only the anchor the
-            // sitter clicked. Without this, a clash on a later occurrence was
-            // only discovered later (or never) even though accepting commits
-            // the sitter to the whole series.
-            if (job.JobSeries_ID.HasValue)
-            {
-                var clashDate = FindSeriesConflictDate(currentSitterId, job.JobSeries_ID.Value, job.Job_ID);
-                if (clashDate != null)
-                    return Fail("You already have another booking on " + clashDate +
-                                ". Accepting covers every day of this series, so it cannot be accepted.");
-            }
-
-            // Phase 1B/G1: atomic accept — anchor, series cascade and notification
-            // commit or roll back together. The conditional anchor UPDATE is the
-            // concurrency guard: a racing accept/hire blocks on the row lock under
-            // READ COMMITTED, and the loser matches zero rows -> conflict response
-            // (never a silent no-op success).
             using (var tx = _db.Database.BeginTransaction())
             {
+                try
+                {                // Acquire sitter booking lock before reloading/validating
+                var lockResult = helper.AcquireSitterBookingLock(currentSitterId);
+                if (lockResult < 0)
+                {
+                    tx.Rollback();
+                    return Fail("You are temporarily locked out.");
+                }
+
+                // Reload invitation, job, and slots after lock
+                var inv2 = GetInvRow(invitationId);
+                if (inv2 == null || !inv2.Sitter_ID.HasValue || inv2.Sitter_ID.Value != currentSitterId)
+                {
+                    tx.Rollback();
+                    return Fail("Invitation not found.");
+                }
+
+                if (!string.Equals(inv2.Status, "Invited", StringComparison.OrdinalIgnoreCase))
+                {
+                    tx.Rollback();
+                    return Fail("Invitation already " + inv2.Status + ".", isConflict: true);
+                }
+
+                if (!inv2.Job_ID.HasValue)
+                {
+                    tx.Rollback();
+                    return Fail("Job no longer available.", isConflict: true);
+                }
+
+                var job = _db.Jobs.FirstOrDefault(j => j.Job_ID == inv2.Job_ID.Value && !j.IsDeleted);
+                if (job == null)
+                {
+                    tx.Rollback();
+                    return Fail("Job no longer available.", isConflict: true);
+                }
+
+                if (job.Status != JobStatus.Open.ToDisplayString())
+                {
+                    tx.Rollback();
+                    return Fail("This job was already assigned.", isConflict: true);
+                }
+
+                // Revalidate availability and conflicts via the shared helper
+                // after taking the sitter lock.  This uses the same effective
+                // availability policy as matching and hiring.
+                var requiredSlots = _db.JobTimeSlots
+                    .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
+                    .Select(js => js.Slot_ID.Value)
+                    .ToList();
+
+                helper.ValidateJobAvailability(currentSitterId, job.JobDate, requiredSlots, job.City, excludeJobId: job.Job_ID);
+
+                // Phase A (post-demo fix): the accept below cascades to EVERY
+                // invitation of this sitter in the series, so the conflict check
+                // must cover every OPEN sibling date — not only the anchor the
+                // sitter clicked. Without this, a clash on a later occurrence was
+                // only discovered later (or never) even though accepting commits
+                // the sitter to the whole series.
+                if (job.JobSeries_ID.HasValue)
+                {
+                    string openStatus = JobStatus.Open.ToDisplayString();
+                    var seriesOpenJobs = _db.Jobs
+                        .Where(j => j.JobSeries_ID == job.JobSeries_ID.Value && !j.IsDeleted &&
+                                    j.Status == openStatus)
+                        .Select(j => j.Job_ID)
+                        .ToList();
+
+                    var acceptedOrInvitedCount = _db.Database.SqlQuery<int>(
+                        "SELECT COUNT(*) FROM JobInvitation WHERE Sitter_ID = @p0 " +
+                        "AND Status = @p1 AND Job_ID IN (SELECT Job_ID FROM Job WHERE JobSeries_ID = @p2 AND IsDeleted = 0 AND Status = @p3)",
+                        currentSitterId, "Invited", job.JobSeries_ID.Value, openStatus)
+                        .FirstOrDefault();
+                    if (acceptedOrInvitedCount != seriesOpenJobs.Count)
+                        return Fail("Every open day of this series must still be invited before it can be accepted.", isConflict: true);
+
+                    var clashDate = helper.FindSeriesConflictDate(currentSitterId, job.JobSeries_ID.Value, job.Job_ID);
+                    if (clashDate != null)
+                        return Fail("You already have another booking on " + clashDate +
+                                    ". Accepting covers every day of this series, so it cannot be accepted.", isConflict: true);
+
+                    foreach (var seriesJob in _db.Jobs.Where(j => j.JobSeries_ID == job.JobSeries_ID.Value &&
+                                                                   !j.IsDeleted && j.Status == openStatus).ToList())
+                    {
+                        var seriesSlots = _db.JobTimeSlots.Where(js => js.Job_ID == seriesJob.Job_ID && js.Slot_ID.HasValue)
+                            .Select(js => js.Slot_ID.Value).ToList();
+                        helper.ValidateJobAvailability(currentSitterId, seriesJob.JobDate, seriesSlots, seriesJob.City, excludeJobId: seriesJob.Job_ID);
+                    }
+                }
+
+                // Phase 1B/G1: atomic accept — anchor, series cascade and notification
+                // commit or roll back together. The conditional anchor UPDATE is the
+                // concurrency guard: a racing accept/hire blocks on the row lock under
+                // READ COMMITTED, and the loser matches zero rows -> conflict response
+                // (never a silent no-op success).
                 int anchorRows = _db.Database.ExecuteSqlCommand(
                     "UPDATE JobInvitation SET Status = @p0, RespondedAt = @p1 " +
-                    "WHERE JobInvitation_ID = @p2 AND Status = @p3",
-                    "Accepted", DateTime.UtcNow, invitationId, "Invited");
+                    "WHERE JobInvitation_ID = @p2 AND Status = @p3 AND Sitter_ID = @p4",
+                    "Accepted", DateTime.UtcNow, invitationId, "Invited", currentSitterId);
                 if (anchorRows == 0)
                 {
                     tx.Rollback();
                     var current = GetInvRow(invitationId);
-                    return Fail("Invitation already " + (current != null ? current.Status : "responded") + ".");
+                    return Fail("Invitation already " + (current != null ? current.Status : "responded") + ".", isConflict: true);
                 }
 
-                int jobId = inv.Job_ID.Value;
+                int jobId = inv2.Job_ID.Value;
                 var anchorJob = _db.Jobs.FirstOrDefault(j => j.Job_ID == jobId && !j.IsDeleted);
                 if (anchorJob != null && anchorJob.JobSeries_ID.HasValue)
                 {
@@ -467,27 +563,286 @@ namespace WebApplication2.Services.Implementations
                     _db.Database.ExecuteSqlCommand(
                         "UPDATE JobInvitation SET Status = @p0, RespondedAt = @p1 " +
                         "WHERE Job_ID IN (SELECT Job_ID FROM Job WHERE JobSeries_ID = @p2 AND IsDeleted = 0) " +
-                        "AND Sitter_ID = @p3",
-                        "Accepted", DateTime.UtcNow, anchorJob.JobSeries_ID.Value, currentSitterId);
+                        "AND Sitter_ID = @p3 AND Status = @p4",
+                        "Accepted", DateTime.UtcNow, anchorJob.JobSeries_ID.Value, currentSitterId, "Invited");
+                }
+
+                var sitter = _db.Babysitters.FirstOrDefault(s => s.Sitter_ID == currentSitterId);
+                string sitterName = sitter != null ? sitter.FullName : "A sitter";
+
+                if (anchorJob != null && anchorJob.JobSeries_ID.HasValue)
+                {
+                    var seriesJobs = _db.Jobs
+                        .Where(j => j.JobSeries_ID == anchorJob.JobSeries_ID.Value && !j.IsDeleted && j.Status == JobStatus.Open.ToDisplayString())
+                        .ToList();
+                    foreach (var sj in seriesJobs)
+                    {
+                        var sjSlots = _db.JobTimeSlots
+                            .Where(js => js.Job_ID == sj.Job_ID && js.Slot_ID.HasValue)
+                            .Select(js => js.Slot_ID.Value)
+                            .ToList();
+                        rejectedCompeting += ResolveCompetingInvitations(invitationId, sj.Job_ID, currentSitterId, sj.JobDate, sjSlots, sitterName);
+                    }
+                }
+                else
+                {
+                    rejectedCompeting += ResolveCompetingInvitations(invitationId, job.Job_ID, currentSitterId, job.JobDate, requiredSlots, sitterName);
                 }
 
                 if (job.Parent_ID.HasValue)
                 {
-                    var sitter = _db.Babysitters.FirstOrDefault(s => s.Sitter_ID == currentSitterId);
                     InsertNotification(job.Parent_ID.Value, "Parent",
-                        (sitter != null ? sitter.FullName : "A sitter") + " accepted your invitation for: " + job.Title,
-                        "InvitationAccepted");
+                        sitterName + " accepted your invitation for: " + job.Title,
+                        "InvitationAccepted", job.Job_ID);
                 }
 
-                tx.Commit();
+                    tx.Commit();
+                }
+                catch (InvalidOperationException ex)
+                {
+                    tx.Rollback();
+                    return Fail(ex.Message, isConflict: true);
+                }
+                catch (KeyNotFoundException ex)
+                {
+                    tx.Rollback();
+                    return Fail(ex.Message, isConflict: false);
+                }
+                catch (ArgumentException ex)
+                {
+                    tx.Rollback();
+                    return Fail(ex.Message, isConflict: false);
+                }
             }
 
-            return Ok("Invitation accepted.");
+            return new InvitationOperationResult
+            {
+                Success = true,
+                Message = "Invitation accepted.",
+                RejectedCompetingCount = rejectedCompeting
+            };
         }
 
-        // ------------------------------------------------------------------
-        // Sitter: decline an invitation
-        // ------------------------------------------------------------------
+        private sealed class JobSlotRow
+        {
+            public int Job_ID { get; set; }
+            public int Slot_ID { get; set; }
+            public TimeSpan StartTime { get; set; }
+            public TimeSpan EndTime { get; set; }
+        }
+
+        private sealed class CompetingInvitationRow
+        {
+            public int JobInvitation_ID { get; set; }
+            public int Job_ID { get; set; }
+            public int? Parent_ID { get; set; }
+            public DateTime JobDate { get; set; }
+            public int? JobSeries_ID { get; set; }
+        }
+
+        private int ResolveCompetingInvitations(
+            int acceptedInvitationId,
+            int acceptedJobId,
+            int sitterId,
+            DateTime jobDate,
+            List<int> slotIds,
+            string sitterName)
+        {
+            if (slotIds == null || slotIds.Count == 0)
+                return 0;
+
+            string slotIn = string.Join(",", slotIds.Distinct());
+            var competing = _db.Database.SqlQuery<CompetingInvitationRow>(
+                "SELECT DISTINCT i.JobInvitation_ID, i.Job_ID, j.Parent_ID, j.JobDate, j.JobSeries_ID " +
+                "FROM JobInvitation i " +
+                "INNER JOIN Job j ON j.Job_ID = i.Job_ID " +
+                "INNER JOIN JobTimeSlot jts ON jts.Job_ID = j.Job_ID " +
+                "WHERE i.Sitter_ID = @p0 " +
+                "  AND i.Status = 'Invited' " +
+                "  AND i.JobInvitation_ID <> @p1 " +
+                "  AND j.Job_ID <> @p2 " +
+                "  AND j.IsDeleted = 0 " +
+                "  AND j.Status = 'Open' " +
+                "  AND CAST(j.JobDate AS DATE) = @p3 " +
+                "  AND jts.Slot_ID IN (" + slotIn + ")",
+                new SqlParameter("@p0", SqlDbType.Int) { Value = sitterId },
+                new SqlParameter("@p1", SqlDbType.Int) { Value = acceptedInvitationId },
+                new SqlParameter("@p2", SqlDbType.Int) { Value = acceptedJobId },
+                new SqlParameter("@p3", SqlDbType.Date) { Value = jobDate.Date })
+                .ToList();
+
+            if (competing.Count == 0)
+                return 0;
+
+            var competingInvIds = competing.Select(c => c.JobInvitation_ID).Distinct().ToList();
+            string invIn = string.Join(",", competingInvIds);
+            _db.Database.ExecuteSqlCommand(
+                "UPDATE JobInvitation SET Status = 'Rejected', RespondedAt = SYSUTCDATETIME() " +
+                "WHERE JobInvitation_ID IN (" + invIn + ") AND Status = 'Invited'");
+
+            var slotTimes = _db.Database.SqlQuery<JobSlotRow>(
+                "SELECT TOP 10 0 AS Job_ID, ts.Slot_ID, ts.StartTime, ts.EndTime " +
+                "FROM TimeSlot ts WHERE ts.Slot_ID IN (" + slotIn + ") ORDER BY ts.StartTime")
+                .ToList();
+            string timeLabel = slotTimes.Count > 0
+                ? string.Join(", ", slotTimes.Select(s => $"{s.StartTime:hh\\:mm}–{s.EndTime:hh\\:mm}"))
+                : "the requested time";
+
+            foreach (var c in competing)
+            {
+                if (!c.Parent_ID.HasValue) continue;
+                string seriesSuffix = c.JobSeries_ID.HasValue
+                    ? " Your other pending dates in this request remain active."
+                    : "";
+                InsertNotification(
+                    c.Parent_ID.Value,
+                    "Parent",
+                    $"{sitterName} selected another parent's request for {c.JobDate:ddd, MMM dd, yyyy} ({timeLabel}). That date/time was not selected.{seriesSuffix}",
+                    "RequestNotSelected",
+                    c.Job_ID);
+            }
+
+            return competingInvIds.Count;
+        }
+
+        public InvitationOperationResult AcceptSelected(List<int> invitationIds, int currentSitterId)
+        {
+            if (invitationIds == null || invitationIds.Count == 0)
+                return Fail("Select at least one occurrence to accept.");
+
+            var distinctIds = invitationIds.Where(id => id > 0).Distinct().ToList();
+            if (distinctIds.Count == 0)
+                return Fail("No valid invitation IDs provided.");
+
+            if (IsLocked(currentSitterId))
+                return Fail("You are temporarily locked out.");
+
+            var helper = new BookingConsistencyHelper(_db);
+            int rejectedCompeting = 0;
+
+            using (var tx = _db.Database.BeginTransaction())
+            {
+                try
+                {
+                    var lockResult = helper.AcquireSitterBookingLock(currentSitterId);
+                    if (lockResult < 0)
+                    {
+                        tx.Rollback();
+                        return Fail("Could not acquire booking lock. Please try again.", isConflict: true);
+                    }
+
+                    var sitter = _db.Babysitters.FirstOrDefault(s => s.Sitter_ID == currentSitterId && !s.IsDeleted);
+                    string sitterName = sitter != null ? sitter.FullName : "A sitter";
+
+                    var acceptedInBatch = new HashSet<(DateTime Date, int SlotId)>();
+                    var parentNotifTargets = new Dictionary<int, (int JobId, List<DateTime> Dates)>();
+
+                    foreach (var invId in distinctIds)
+                    {
+                        var inv = GetInvRow(invId);
+                        if (inv == null || !inv.Sitter_ID.HasValue || inv.Sitter_ID.Value != currentSitterId)
+                        {
+                            tx.Rollback();
+                            return Fail("One or more invitations were not found.");
+                        }
+
+                        if (!string.Equals(inv.Status, "Invited", StringComparison.OrdinalIgnoreCase))
+                        {
+                            tx.Rollback();
+                            return Fail($"Invitation #{invId} is already {inv.Status}.", isConflict: true);
+                        }
+
+                        if (!inv.Job_ID.HasValue)
+                        {
+                            tx.Rollback();
+                            return Fail("Job no longer available.", isConflict: true);
+                        }
+
+                        var job = _db.Jobs.FirstOrDefault(j => j.Job_ID == inv.Job_ID.Value && !j.IsDeleted);
+                        if (job == null || job.Status != JobStatus.Open.ToDisplayString())
+                        {
+                            tx.Rollback();
+                            return Fail("One or more selected occurrences are no longer open.", isConflict: true);
+                        }
+
+                        var requiredSlots = _db.JobTimeSlots
+                            .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
+                            .Select(js => js.Slot_ID.Value)
+                            .ToList();
+
+                        foreach (var sid in requiredSlots)
+                        {
+                            if (!acceptedInBatch.Add((job.JobDate.Date, sid)))
+                            {
+                                tx.Rollback();
+                                return Fail($"Your selection contains overlapping requests on {job.JobDate:yyyy-MM-dd}.", isConflict: true);
+                            }
+                        }
+
+                        helper.ValidateJobAvailability(currentSitterId, job.JobDate, requiredSlots, job.City, excludeJobId: job.Job_ID);
+
+                        int updated = _db.Database.ExecuteSqlCommand(
+                            "UPDATE JobInvitation SET Status = @p0, RespondedAt = @p1 " +
+                            "WHERE JobInvitation_ID = @p2 AND Status = @p3 AND Sitter_ID = @p4",
+                            "Accepted", DateTime.UtcNow, invId, "Invited", currentSitterId);
+                        if (updated == 0)
+                        {
+                            tx.Rollback();
+                            return Fail("One or more selected occurrences were already responded to.", isConflict: true);
+                        }
+
+                        rejectedCompeting += ResolveCompetingInvitations(
+                            invId, job.Job_ID, currentSitterId, job.JobDate, requiredSlots, sitterName);
+
+                        if (job.Parent_ID.HasValue)
+                        {
+                            if (!parentNotifTargets.TryGetValue(job.Parent_ID.Value, out var target))
+                                parentNotifTargets[job.Parent_ID.Value] = (job.Job_ID, new List<DateTime> { job.JobDate });
+                            else
+                                target.Dates.Add(job.JobDate);
+                        }
+                    }
+
+                    foreach (var kvp in parentNotifTargets)
+                    {
+                        var datesText = kvp.Value.Dates.Count == 1
+                            ? kvp.Value.Dates[0].ToString("ddd, MMM dd, yyyy")
+                            : $"{kvp.Value.Dates.Count} selected occurrence(s)";
+                        InsertNotification(
+                            kvp.Key,
+                            "Parent",
+                            $"{sitterName} accepted your request for {datesText}.",
+                            "InvitationAccepted",
+                            kvp.Value.JobId);
+                    }
+
+                    tx.Commit();
+                }
+                catch (InvalidOperationException ex)
+                {
+                    tx.Rollback();
+                    return Fail(ex.Message, isConflict: true);
+                }
+                catch (KeyNotFoundException ex)
+                {
+                    tx.Rollback();
+                    return Fail(ex.Message, isConflict: false);
+                }
+                catch (ArgumentException ex)
+                {
+                    tx.Rollback();
+                    return Fail(ex.Message, isConflict: false);
+                }
+            }
+
+            return new InvitationOperationResult
+            {
+                Success = true,
+                Message = $"Accepted {distinctIds.Count} occurrence(s).",
+                RejectedCompetingCount = rejectedCompeting
+            };
+        }
+
         public InvitationOperationResult Decline(int invitationId, int currentSitterId)
         {
             var inv = GetInvRow(invitationId);
@@ -521,10 +876,11 @@ namespace WebApplication2.Services.Implementations
                     var anchorJob = _db.Jobs.FirstOrDefault(j => j.Job_ID == inv.Job_ID.Value && !j.IsDeleted);
                     if (anchorJob != null && anchorJob.JobSeries_ID.HasValue)
                     {
+                        // D5 FIX: Add Status filter to prevent re-declining already-processed invitations
                         _db.Database.ExecuteSqlCommand(
                             "UPDATE JobInvitation SET Status = @p0, RespondedAt = @p1 " +
                             "WHERE Job_ID IN (SELECT Job_ID FROM Job WHERE JobSeries_ID = @p2 AND IsDeleted = 0) " +
-                            "AND Sitter_ID = @p3",
+                            "AND Sitter_ID = @p3 AND Status IN ('Invited', 'Accepted')",
                             "Declined", DateTime.UtcNow, anchorJob.JobSeries_ID.Value, currentSitterId);
                     }
                 }
@@ -570,6 +926,7 @@ namespace WebApplication2.Services.Implementations
             if (dto == null)
                 return Fail("Invalid request.");
 
+            // Validate caller and initial request (before lock, cheap checks)
             var job = _db.Jobs.FirstOrDefault(j => j.Job_ID == jobId && !j.IsDeleted);
             if (job == null)
                 return Fail("Job not found.");
@@ -581,39 +938,76 @@ namespace WebApplication2.Services.Implementations
             if (job.Status != JobStatus.Open.ToDisplayString())
                 return Fail("Job is not open.");
 
-            var inv = _db.Database.SqlQuery<JobInvitationRowDto>(
-                "SELECT JobInvitation_ID, Job_ID, Sitter_ID, Status, InvitedAt, RespondedAt " +
-                "FROM JobInvitation WHERE Job_ID = @p0 AND Sitter_ID = @p1 AND Status = @p2",
-                jobId, dto.SitterId, "Accepted").FirstOrDefault();
-
-            if (inv == null)
-                return Fail("That sitter has not accepted this job.");
-
-            var requiredSlots = _db.JobTimeSlots
-                .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
-                .Select(js => js.Slot_ID.Value)
-                .ToList();
-
-            if (HasConflict(dto.SitterId, job.JobDate, requiredSlots))
-                return Fail("That sitter now has a conflicting booking.");
-
-            // Phase A: hiring cascades assignment across every OPEN sibling of
-            // the series, so validate each sibling date — not just the day the
-            // parent happened to open. Mirrors the Accept-side series scan.
-            if (job.JobSeries_ID.HasValue)
-            {
-                var clashDate = FindSeriesConflictDate(dto.SitterId, job.JobSeries_ID.Value, job.Job_ID);
-                if (clashDate != null)
-                    return Fail("That sitter now has a conflicting booking on " + clashDate + ".");
-            }
-
-            // Phase 1B/G1: atomic hire — hired/superseded invitations, head + series
-            // assignment and ALL notifications commit or roll back together.
-            // Conditional UPDATEs are the concurrency guards: a racing hire/accept
-            // matches zero rows on the loser -> existing conflict message, never a
-            // contradictory assignment or duplicate notification.
             using (var tx = _db.Database.BeginTransaction())
             {
+                try
+                {
+                    var helper = new BookingConsistencyHelper(_db);
+
+                    // Acquire sitter lock before reloading and validating
+                    int lockResult = helper.AcquireSitterBookingLock(dto.SitterId);
+                    if (lockResult < 0)
+                        throw new InvalidOperationException("Could not acquire sitter booking lock.");
+
+                    // Reload job after lock (fresh state)
+                    job = _db.Jobs.FirstOrDefault(j => j.Job_ID == jobId && !j.IsDeleted);
+                    if (job == null)
+                        throw new InvalidOperationException("Job not found.");
+
+                    if (job.Status != JobStatus.Open.ToDisplayString())
+                        throw new InvalidOperationException("Job is not open.");
+
+                    int jobParentIdReload = job.Parent_ID.HasValue ? job.Parent_ID.Value : 0;
+                    if (jobParentIdReload != dto.ParentId)
+                        throw new InvalidOperationException("Not your job.");
+
+                    // Reload invitation after lock
+                    var inv = _db.Database.SqlQuery<JobInvitationRowDto>(
+                        "SELECT JobInvitation_ID, Job_ID, Sitter_ID, Status, InvitedAt, RespondedAt " +
+                        "FROM JobInvitation WHERE Job_ID = @p0 AND Sitter_ID = @p1 AND Status = @p2",
+                        jobId, dto.SitterId, "Accepted").FirstOrDefault();
+
+                    if (inv == null)
+                        throw new InvalidOperationException("That sitter has not accepted this job.");
+
+                    // Reload slots after lock
+                    var requiredSlots = _db.JobTimeSlots
+                        .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
+                        .Select(js => js.Slot_ID.Value)
+                        .ToList();
+
+                    // Revalidate conflict AFTER lock (excluding this job itself, since the sitter already accepted it)
+                    helper.ValidateJobAvailability(dto.SitterId, job.JobDate, requiredSlots, job.City, excludeJobId: job.Job_ID);
+
+                    // Revalidate series-wide conflicts AFTER lock
+                    if (job.JobSeries_ID.HasValue)
+                    {
+                        var clashDate = helper.FindSeriesConflictDate(dto.SitterId, job.JobSeries_ID.Value, job.Job_ID);
+                        if (clashDate != null)
+                            throw new InvalidOperationException("That sitter now has a conflicting booking on " + clashDate + ".");
+
+                        // Hiring a series assigns every open sibling.  Validate
+                        // availability for every one before writing any assignment.
+                        string openStatusHire = JobStatus.Open.ToDisplayString();
+                        var seriesJobs = _db.Jobs.Where(j => j.JobSeries_ID == job.JobSeries_ID.Value &&
+                                                            !j.IsDeleted &&
+                                                            j.Status == openStatusHire)
+                                                 .ToList();
+                        var acceptedSeriesInvitations = _db.Database.SqlQuery<int>(
+                            "SELECT COUNT(*) FROM JobInvitation WHERE Sitter_ID = @p0 AND Status = @p1 " +
+                            "AND Job_ID IN (SELECT Job_ID FROM Job WHERE JobSeries_ID = @p2 AND IsDeleted = 0 AND Status = @p3)",
+                            dto.SitterId, "Accepted", job.JobSeries_ID.Value, openStatusHire)
+                            .FirstOrDefault();
+                        if (acceptedSeriesInvitations != seriesJobs.Count)
+                            throw new InvalidOperationException("That sitter has not accepted every open day in this series.");
+
+                        foreach (var seriesJob in seriesJobs)
+                        {
+                            var seriesSlots = _db.JobTimeSlots.Where(js => js.Job_ID == seriesJob.Job_ID && js.Slot_ID.HasValue)
+                                                              .Select(js => js.Slot_ID.Value).ToList();
+                            helper.ValidateJobAvailability(dto.SitterId, seriesJob.JobDate, seriesSlots, seriesJob.City, excludeJobId: seriesJob.Job_ID);
+                        }
+                    }
                 // Chosen sitter -> Hired (only from Accepted: exactly-once)
                 int hiredRows = _db.Database.ExecuteSqlCommand(
                     "UPDATE JobInvitation SET Status = @p0, RespondedAt = @p1 " +
@@ -645,6 +1039,23 @@ namespace WebApplication2.Services.Implementations
                 // only Open, non-deleted siblings are assigned)
                 if (job.JobSeries_ID.HasValue)
                 {
+                    // Keep every occurrence's invitation state aligned with its
+                    // assignment.  The precondition above guarantees that all
+                    // open siblings were accepted before any of these writes.
+                    _db.Database.ExecuteSqlCommand(
+                        "UPDATE JobInvitation SET Status = @p0, RespondedAt = @p1 " +
+                        "WHERE Sitter_ID = @p2 AND Status = @p3 " +
+                        "AND Job_ID IN (SELECT Job_ID FROM Job WHERE JobSeries_ID = @p4 AND IsDeleted = 0 AND Status = @p5)",
+                        "Hired", DateTime.UtcNow, dto.SitterId, "Accepted",
+                        job.JobSeries_ID.Value, JobStatus.Open.ToDisplayString());
+
+                    _db.Database.ExecuteSqlCommand(
+                        "UPDATE JobInvitation SET Status = @p0, RespondedAt = @p1 " +
+                        "WHERE Sitter_ID <> @p2 AND (Status = @p3 OR Status = @p4) " +
+                        "AND Job_ID IN (SELECT Job_ID FROM Job WHERE JobSeries_ID = @p5 AND IsDeleted = 0 AND Status = @p6)",
+                        "Superseded", DateTime.UtcNow, dto.SitterId, "Accepted", "Invited",
+                        job.JobSeries_ID.Value, JobStatus.Open.ToDisplayString());
+
                     _db.Database.ExecuteSqlCommand(
                         "UPDATE Job SET Status = @p0, AssignedSitter_ID = @p1 " +
                         "WHERE JobSeries_ID = @p2 AND Job_ID <> @p3 AND Status = @p4 AND IsDeleted = 0",
@@ -670,6 +1081,28 @@ namespace WebApplication2.Services.Implementations
                 }
 
                 tx.Commit();
+                }
+                catch (InvalidOperationException ex)
+                {
+                    tx.Rollback();
+                    return Fail(ex.Message, isConflict: true);
+                }
+                catch (KeyNotFoundException ex)
+                {
+                    tx.Rollback();
+                    return Fail(ex.Message, isConflict: false);
+                }
+                catch (ArgumentException ex)
+                {
+                    tx.Rollback();
+                    return Fail(ex.Message, isConflict: false);
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
+                }
+
             }
 
             return Ok("Sitter hired.");
@@ -840,32 +1273,56 @@ namespace WebApplication2.Services.Implementations
             if (!jobDate.HasValue || requiredSlotIds == null || !requiredSlotIds.Any())
                 return false;
 
-            var conflictSlots = new HashSet<int>(requiredSlotIds);
-            int minSlot = requiredSlotIds.Min();
-            if (minSlot > 1)
-                conflictSlots.Add(minSlot - 1);
+            // Half-open interval overlap: slots directly represent the requested hours.
+            // Adjacent bookings (e.g. 10-2 and 2-5) have disjoint slot sets and do NOT conflict.
+            var conflictSlots = requiredSlotIds.Distinct().ToList();
+            var dateOnly = jobDate.Value.Date;
 
             string assignedStatus = JobStatus.Assigned.ToDisplayString();
             string inProgressStatus = JobStatus.InProgress.ToDisplayString();
+            string arrivedStatus = JobStatus.SitterArrived.ToDisplayString();
 
-            return _db.Jobs.Any(j =>
+            // 1. Direct assigned jobs
+            bool hasAssignedConflict = _db.Jobs.Any(j =>
                 !j.IsDeleted &&
                 j.AssignedSitter_ID == sitterId &&
-                (j.Status == assignedStatus || j.Status == inProgressStatus) &&
-                DbFunctions.TruncateTime(j.JobDate) == DbFunctions.TruncateTime(jobDate.Value) &&
+                j.Status != "Cancelled" &&
+                (j.Status == assignedStatus || j.Status == inProgressStatus || j.Status == arrivedStatus) &&
+                DbFunctions.TruncateTime(j.JobDate) == DbFunctions.TruncateTime(dateOnly) &&
                 _db.JobTimeSlots.Any(js =>
                     js.Job_ID == j.Job_ID &&
                     js.Slot_ID.HasValue &&
                     conflictSlots.Contains(js.Slot_ID.Value))
             );
+
+            if (hasAssignedConflict) return true;
+
+            // 2. Confirmed accepted invitations
+            string slotInList = string.Join(",", conflictSlots);
+            string sql =
+                "SELECT COUNT(*) FROM JobInvitation i " +
+                "INNER JOIN Job j ON j.Job_ID = i.Job_ID " +
+                "INNER JOIN JobTimeSlot jts ON jts.Job_ID = j.Job_ID " +
+                "WHERE i.Sitter_ID = @p0 AND i.Status = 'Accepted' " +
+                "  AND j.IsDeleted = 0 AND j.Status <> 'Cancelled' " +
+                "  AND CAST(j.JobDate AS DATE) = @p1 " +
+                "  AND jts.Slot_ID IN (" + slotInList + ")";
+
+            int acceptedCount = _db.Database.SqlQuery<int>(
+                sql,
+                new SqlParameter("@p0", sitterId),
+                new SqlParameter("@p1", dateOnly)).FirstOrDefault();
+
+            return acceptedCount > 0;
         }
 
-        private static InvitationOperationResult Fail(string message)
+        private static InvitationOperationResult Fail(string message, bool isConflict = false)
         {
             return new InvitationOperationResult
             {
                 Success = false,
-                Message = message
+                Message = message,
+                IsConflict = isConflict
             };
         }
 

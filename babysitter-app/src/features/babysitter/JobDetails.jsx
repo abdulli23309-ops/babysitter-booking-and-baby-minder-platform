@@ -1,11 +1,16 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useNavigate, useParams, useLocation, useSearchParams } from 'react-router-dom';
 import BabysitterBottomNav from '../../components/layout/BabysitterBottomNav';
 import BackButton from '../../components/ui/BackButton';
 import { API } from '../../services/api';
 import UserAvatar from '../../components/ui/UserAvatar';
+import { useAuth } from '../auth/AuthContext';
+import { useToast } from '../../components/ui/ToastContext';
 import styles from './job-details.module.css';
+import requestStyles from './job-request.module.css';
 import SeriesContractOverview from '../../components/series/SeriesContractOverview';
+import AssignedTasksCard from '../../components/ui/AssignedTasksCard';
+import { groupJobsBySeries } from '../../utils/seriesGrouping';
 
 const buildImageUrl = (pic) => {
   if (!pic) return null;
@@ -90,15 +95,48 @@ const JobDetails = () => {
   const navigate = useNavigate();
   const { jobId } = useParams();
   const location = useLocation();
+  const { user, userId } = useAuth();
+  const toast = useToast();
 
   const passedJob = location.state?.job;
   const numericJobId = jobId ? parseInt(jobId, 10) : location.state?.jobId || passedJob?.Job_ID;
-  const [job, setJob] = useState(() => passedJob || null);
-  const [loading, setLoading] = useState(() => !passedJob && Boolean(numericJobId));
-  const [error, setError] = useState(null);
+  const isInvalidId = !numericJobId || Number.isNaN(numericJobId) || numericJobId <= 0;
   const [searchParams] = useSearchParams();
+  const seriesIdParam = searchParams.get('seriesId') ? parseInt(searchParams.get('seriesId'), 10) : location.state?.seriesId || null;
+
+  const [job, setJob] = useState(() => passedJob || null);
+  const [seriesInvitations, setSeriesInvitations] = useState([]);
+  const [selectedInvIds, setSelectedInvIds] = useState({});
+  const [loading, setLoading] = useState(() => !passedJob && !isInvalidId);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [error, setError] = useState(() => (isInvalidId ? 'Invalid invitation ID.' : null));
   const wantsHistory = searchParams.get('series') === 'history';
   const isCompleted = (job?.Status || '').toLowerCase() === 'completed';
+
+  const loadSeriesInvitations = useCallback(async (targetSeriesId) => {
+    if (!targetSeriesId) return;
+    try {
+      const all = await API.getSitterInvitations();
+      const matching = (Array.isArray(all) ? all : []).filter(
+        (inv) => Number(inv.JobSeries_ID) === Number(targetSeriesId)
+      );
+      const grouped = groupJobsBySeries(matching);
+      const group = grouped.find((g) => g.type === 'series' && Number(g.seriesId) === Number(targetSeriesId));
+      const sortedJobs = group ? group.jobs : matching;
+      setSeriesInvitations(sortedJobs);
+      setSelectedInvIds((prev) => {
+        const next = {};
+        sortedJobs.forEach((inv) => {
+          if (String(inv.Status || '').toLowerCase() === 'invited') {
+            next[inv.JobInvitation_ID] = prev[inv.JobInvitation_ID] !== undefined ? prev[inv.JobInvitation_ID] : true;
+          }
+        });
+        return next;
+      });
+    } catch {
+      /* keep existing invitations if refresh fails */
+    }
+  }, []);
 
   useEffect(() => {
     if (wantsHistory && isCompleted && job?.Job_ID) {
@@ -110,7 +148,7 @@ const JobDetails = () => {
   }, [wantsHistory, isCompleted, job?.Job_ID, navigate]);
 
   useEffect(() => {
-    if (!numericJobId) return;
+    if (isInvalidId) return;
 
     let isMounted = true;
     (async () => {
@@ -119,6 +157,12 @@ const JobDetails = () => {
         if (isMounted && data) {
           setJob(data);
           setError(null);
+          const resolvedSeriesId = seriesIdParam || data.JobSeries_ID;
+          if (resolvedSeriesId) {
+            await loadSeriesInvitations(resolvedSeriesId);
+          }
+        } else if (isMounted && !data) {
+          setError('Invitation not found or no longer available.');
         }
       } catch (err) {
         console.error('Failed to load job details from API:', err);
@@ -133,43 +177,51 @@ const JobDetails = () => {
     return () => {
       isMounted = false;
     };
-  }, [numericJobId]);
+  }, [numericJobId, seriesIdParam, loadSeriesInvitations]);
 
   const handleConfirm = async () => {
-    const sitterId = Number(localStorage.getItem('userId'));
+    const effectiveSitterId = userId ?? user?.userId ?? user?.Sitter_ID ?? Number(localStorage.getItem('userId'));
     const effectiveJobId = job?.Job_ID || numericJobId;
     if (!effectiveJobId) {
       navigate('/job-request');
       return;
     }
+    if (actionBusy) return;
+    setActionBusy(true);
     try {
-      if (API.confirmJob) {
-        await API.confirmJob(effectiveJobId, sitterId);
-      }
+      await API.confirmJob(effectiveJobId, effectiveSitterId);
+      toast?.success?.('Booking confirmed successfully!');
+      navigate('/job-accepted-success');
     } catch (e) {
-      console.warn('API confirm failed, proceeding with client navigation', e);
+      const msg = e?.response?.data?.message || e?.message || 'Failed to confirm job.';
+      setError(msg);
+      toast?.error?.(msg);
+    } finally {
+      setActionBusy(false);
     }
-    navigate('/upcoming-job-details', {
-      state: {
-        job: {
-          ...job,
-          Job_ID: effectiveJobId,
-          Status: 'Waiting for Parent',
-        },
-      },
-    });
   };
 
   const handleReject = async () => {
     const effectiveJobId = job?.Job_ID || numericJobId;
-    try {
-      if (API.rejectJob && effectiveJobId) {
-        await API.rejectJob(effectiveJobId);
-      }
-    } catch (e) {
-      console.warn('API reject failed, proceeding with client navigation', e);
+    if (!effectiveJobId) {
+      navigate('/job-request');
+      return;
     }
-    navigate('/job-request');
+    if (actionBusy) return;
+    setActionBusy(true);
+    try {
+      if (API.declineInvitationByJob) {
+        await API.declineInvitationByJob(effectiveJobId);
+      }
+      toast?.info?.('Job request declined.');
+      navigate('/job-request');
+    } catch (e) {
+      const msg = e?.response?.data?.message || e?.message || 'Failed to decline job.';
+      setError(msg);
+      toast?.error?.(msg);
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   if (loading) {
@@ -236,10 +288,69 @@ const JobDetails = () => {
       ? 'Session Brief'
       : 'Job Details';
 
+  const effectiveSeriesId = seriesIdParam || job?.JobSeries_ID || null;
+  const hasSeriesOccurrences = effectiveSeriesId != null && seriesInvitations.length > 0;
+  const invitedOccurrences = seriesInvitations.filter(
+    (inv) => String(inv.Status || '').toLowerCase() === 'invited'
+  );
+  const activeSelectedIds = invitedOccurrences
+    .map((inv) => inv.JobInvitation_ID)
+    .filter((id) => selectedInvIds[id]);
+  const seriesAnchor = seriesInvitations[0] || null;
+  const seriesDates = seriesInvitations
+    .map((j) => (j.JobDate ? new Date(j.JobDate).getTime() : null))
+    .filter((t) => t != null);
+  const seriesStartStr = seriesDates.length
+    ? new Date(Math.min(...seriesDates)).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+    : 'Flexible';
+  const seriesEndStr = seriesDates.length
+    ? new Date(Math.max(...seriesDates)).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+    : '';
+  const seriesDateRange = seriesEndStr && seriesEndStr !== seriesStartStr ? `${seriesStartStr} - ${seriesEndStr}` : seriesStartStr;
+
+  const handleAcceptSelectedSeries = async () => {
+    if (actionBusy || activeSelectedIds.length === 0) return;
+    setActionBusy(true);
+    try {
+      const res = await API.acceptSelectedInvitations(activeSelectedIds);
+      const rejected = res?.rejectedCompetingCount ?? 0;
+      toast?.success?.(
+        rejected > 0
+          ? `Accepted ${activeSelectedIds.length} occurrence(s). ${rejected} conflicting request(s) from other parents were resolved.`
+          : `Accepted ${activeSelectedIds.length} occurrence(s)!`
+      );
+      await loadSeriesInvitations(effectiveSeriesId);
+      const updatedJob = await API.getJobDetails(numericJobId).catch(() => null);
+      if (updatedJob) setJob(updatedJob);
+    } catch (err) {
+      toast?.error?.(err?.message || 'Failed to accept selected occurrences.');
+      await loadSeriesInvitations(effectiveSeriesId);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleDeclineSeries = async () => {
+    if (actionBusy || !seriesAnchor?.JobInvitation_ID) return;
+    const confirmed = window.confirm(
+      `Decline this entire series? This declines all ${seriesInvitations.length} day(s) and cannot be undone.`
+    );
+    if (!confirmed) return;
+    setActionBusy(true);
+    try {
+      await API.declineInvitation(seriesAnchor.JobInvitation_ID);
+      toast?.info?.('Invitation declined.');
+      navigate('/job-request');
+    } catch (err) {
+      toast?.error?.(err?.message || 'Failed to decline invitation.');
+      setActionBusy(false);
+    }
+  };
+
   // Phase 5.1 fix: Reject / Confirm are rendered only while the request is still
   // awaiting this sitter's confirmation. Active (Assigned / Confirmed /
   // In Progress), Cancelled and Completed jobs are strictly read-only.
-  const showSitterActions = isAwaitingSitterConfirmation(job?.Status);
+  const showSitterActions = !hasSeriesOccurrences && isAwaitingSitterConfirmation(job?.Status);
 
   return (
     <div className={styles.container}>
@@ -332,6 +443,13 @@ const JobDetails = () => {
         </div>
       )}
 
+      <AssignedTasksCard
+        taskAllocationVersion={job?.TaskAllocationVersion ?? job?.taskAllocationVersion}
+        children={childrenList}
+        childTasks={job?.ChildTasks ?? job?.childTasks}
+        assignedTasks={job?.AssignedTasks ?? job?.assignedTasks}
+      />
+
       {/* Job Specifics 4-Bento Grid */}
       <h3 className={styles.sectionTitle}>Job Specifics</h3>
       <div className={styles.bentoGrid}>
@@ -394,16 +512,108 @@ const JobDetails = () => {
 
       <SeriesContractOverview job={job} />
 
+      {hasSeriesOccurrences && (
+        <section style={{ marginTop: 16 }}>
+          <h3 className={styles.sectionTitle}>
+            Series Occurrences ({seriesInvitations.length} days · {seriesDateRange})
+          </h3>
+          <div className={requestStyles.occurrenceList} role="list" aria-label={`Occurrences of the series ${seriesDateRange}`}>
+            {seriesInvitations.map((inv) => {
+              const isInvited = String(inv.Status || '').toLowerCase() === 'invited';
+              const isChecked = isInvited && !!selectedInvIds[inv.JobInvitation_ID];
+              return (
+                <div
+                  key={inv.JobInvitation_ID}
+                  role="listitem"
+                  className={requestStyles.occurrenceRow}
+                  aria-label={`Day ${inv.SeriesOccurrenceIndex ?? ''} ${inv.JobDate ? new Date(inv.JobDate).toDateString() : 'flexible'}, ${inv.Status}`}
+                >
+                  <div className={requestStyles.occurrenceInfo} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    {isInvited && (
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() =>
+                          setSelectedInvIds((prev) => ({
+                            ...prev,
+                            [inv.JobInvitation_ID]: !isChecked,
+                          }))
+                        }
+                        aria-label={`Select ${inv.JobDate ? new Date(inv.JobDate).toDateString() : 'occurrence'}`}
+                      />
+                    )}
+                    <div>
+                      <span className={requestStyles.occurrenceDate}>
+                        Day {inv.SeriesOccurrenceIndex} · {inv.JobDate
+                          ? new Date(inv.JobDate).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })
+                          : 'Flexible'}
+                        {inv.TimeSummary ? ` · ${inv.TimeSummary}` : ''}
+                      </span>
+                      <span className={requestStyles.occurrenceStatus} data-status={String(inv.Status || '').toLowerCase()} style={{ marginLeft: 8 }}>
+                        {inv.Status === 'Accepted' ? 'Accepted' : inv.Status === 'Invited' ? 'Awaiting response' : inv.Status}
+                      </span>
+                    </div>
+                  </div>
+                  <span className={requestStyles.occurrencePay}>PKR {Number(inv.JobPayment || 0).toLocaleString()}</span>
+                </div>
+              );
+            })}
+            <p className={requestStyles.occurrenceHint}>
+              {invitedOccurrences.length > 0
+                ? `${activeSelectedIds.length} of ${invitedOccurrences.length} pending occurrence(s) selected. Accepting resolves only conflicting requests for those exact dates/times.`
+                : 'All occurrences in this series have been responded to.'}
+            </p>
+          </div>
+
+          {invitedOccurrences.length > 0 ? (
+            <div className={requestStyles.requestActions} style={{ marginTop: 12 }}>
+              <button
+                type="button"
+                disabled={actionBusy || activeSelectedIds.length === 0}
+                className={requestStyles.btnPrimary}
+                aria-label={`Accept selected occurrences: ${activeSelectedIds.length} days`}
+                onClick={handleAcceptSelectedSeries}
+              >
+                {actionBusy
+                  ? 'Accepting…'
+                  : activeSelectedIds.length === invitedOccurrences.length
+                  ? `Accept all (${activeSelectedIds.length})`
+                  : `Accept selected (${activeSelectedIds.length})`}
+              </button>
+              <button
+                type="button"
+                disabled={actionBusy}
+                className={requestStyles.btnOutlineRed}
+                aria-label={`Decline series: ${seriesDateRange}, ${seriesInvitations.length} days`}
+                onClick={handleDeclineSeries}
+              >
+                Decline series
+              </button>
+            </div>
+          ) : (
+            <p className={requestStyles.acceptedNote} role="status" style={{ marginTop: 12 }}>
+              ✅ Accepted — waiting for the parent to hire you. These days appear under My Jobs once hired.
+            </p>
+          )}
+        </section>
+      )}
+
+      {effectiveSeriesId != null && !hasSeriesOccurrences && job && (
+        <p className={requestStyles.acceptedNote} role="status" style={{ marginTop: 12 }}>
+          This series invitation has no remaining pending/accepted occurrences (current status: {job.Status}).
+        </p>
+      )}
+
       {/* Bottom Action Buttons (Reject & Confirm) — only while the sitter's
           response is still pending (Phase 5.1: hidden for active / cancelled /
           completed jobs). */}
       {showSitterActions && (
         <div className={styles.actionRow}>
-          <button type="button" onClick={handleReject} className={styles.rejectBtn}>
-            Reject
+          <button type="button" onClick={handleReject} disabled={actionBusy} className={styles.rejectBtn}>
+            {actionBusy ? 'Please wait...' : 'Reject'}
           </button>
-          <button type="button" onClick={handleConfirm} className={styles.confirmBtn}>
-            Confirm
+          <button type="button" onClick={handleConfirm} disabled={actionBusy} className={styles.confirmBtn}>
+            {actionBusy ? 'Confirming...' : 'Confirm'}
           </button>
         </div>
       )}

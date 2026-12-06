@@ -8,6 +8,18 @@
 --   3. No foreign key or other object may reference dbo.JobSeries.
 -- Never touches Job, JobInvitation, Notification rows or any other object.
 -- ============================================================================
+-- Target database context guard (pre-deployment precaution)
+USE [BabySitterBooking and BabyMinder];
+GO
+
+-- Prevent accidental execution in unintended databases
+IF DB_NAME() <> N'BabySitterBooking and BabyMinder'
+BEGIN
+    RAISERROR(N'rollback_jobseries.sql: Refusing to execute outside [BabySitterBooking and BabyMinder]. Current DB: %s', 16, 1, DB_NAME());
+    SET NOEXEC ON;
+END
+GO
+
 SET QUOTED_IDENTIFIER ON;
 GO
 

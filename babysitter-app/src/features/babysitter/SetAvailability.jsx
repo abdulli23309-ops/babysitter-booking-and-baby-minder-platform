@@ -41,7 +41,7 @@ const formatLocalDate = (date) => {
   return `${y}-${m}-${d}`;
 };
 
-const getNext4WeekDates = (weekdayName) => {
+const getNext12WeekDates = (weekdayName) => {
   const dayMap = {
     Sunday: 0,
     Monday: 1,
@@ -60,13 +60,16 @@ const getNext4WeekDates = (weekdayName) => {
   const currentDay = base.getDay();
   const daysUntilTarget = (targetDay - currentDay + 7) % 7;
 
-  for (let w = 0; w < 4; w += 1) {
+  // 12-week authoring horizon (84 days)
+  for (let w = 0; w < 12; w += 1) {
     const d = new Date(base);
     d.setDate(base.getDate() + daysUntilTarget + w * 7);
     dates.push(formatLocalDate(d));
   }
   return dates;
 };
+
+const getNext4WeekDates = getNext12WeekDates;
 
 // Phase 8Q: weekday name for a local YYYY-MM-DD key (0 = Sunday, matching
 // Date#getDay). Translates a booked/availability date into a grid column key.
@@ -97,6 +100,11 @@ export default function SetAvailability() {
   // Modal state for custom confirm dialogs (Clear All, etc.)
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [pendingClearAction, setPendingClearAction] = useState(null);
+  // Guard against duplicate Clear All submissions while one is in flight.
+  const [isClearing, setIsClearing] = useState(false);
+  // Request-generation counter to prevent stale polling responses from
+  // overwriting newer state after Clear All hydration.
+  const availabilityRequestGen = useRef(0);
 
   // Hourly Rate (PKR) state — hydrated from sitter profile, saved with availability
   const [hourlyRate, setHourlyRate] = useState('');
@@ -159,6 +167,30 @@ export default function SetAvailability() {
 
   // Sitter-level 3-hour lockout from Babysitter.SitterLockedUntil (via profile endpoint)
   const [lockoutUntil, setLockoutUntil] = useState(null);
+
+  // Recurring weekly availability rules (durable SitterRecurringRule rows).
+  // Only usable when EnableRecurringRules = "true" on the backend; when off,
+  // API calls return 400 and the UI shows a graceful message.
+  const [recurringRules, setRecurringRules] = useState([]);
+  const [recurringRulesLoading, setRecurringRulesLoading] = useState(false);
+  const [showRecurringRules, setShowRecurringRules] = useState(false);
+
+  // Map slot ID -> { start, end } for building recurring-rule request payloads.
+  const SLOT_TIME_MAP = {
+    1: { start: '08:00', end: '10:00' },
+    2: { start: '11:00', end: '13:00' },
+    3: { start: '14:00', end: '16:00' },
+    4: { start: '17:00', end: '19:00' },
+    5: { start: '20:00', end: '22:00' },
+    8: { start: '23:00', end: '23:59' },
+  };
+
+  // Weekday name -> System.DayOfWeek number (0=Sunday, matching backend convention).
+  const WEEKDAY_NAME_TO_NUMBER = {
+    Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6,
+  };
+
+  const WEEKDAY_NUMBER_TO_NAME = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
   // One-time lockout check on mount. Graceful degradation: if the profile endpoint
   // doesn't return SitterLockedUntil yet, the banner simply stays hidden (no error shown).
@@ -296,26 +328,25 @@ export default function SetAvailability() {
   };
 
   const handleClearAll = () => {
+    if (isClearing) return;
     setPendingClearAction(() => {
       return async () => {
+        setIsClearing(true);
+        // Increment generation so any in-flight polling responses are ignored.
+        availabilityRequestGen.current += 1;
         try {
           if (userId) {
             await API.clearAllAvailability(userId);
           }
+          // Backend confirmed success — refresh both concrete availability
+          // and recurring rules from the server so UI matches database.
+          availabilityRequestGen.current += 1;
+          await hydrateAvailabilityState(availabilityRequestGen.current);
           toast.success('Availability cleared.');
-          setWeeklyGrid({
-            Monday: [],
-            Tuesday: [],
-            Wednesday: [],
-            Thursday: [],
-            Friday: [],
-            Saturday: [],
-            Sunday: [],
-          });
-          hydratedRef.current = false;
-          await fetchAvailability();
         } catch (err) {
           toast.error(err?.message || 'Could not clear availability.');
+        } finally {
+          setIsClearing(false);
         }
       };
     });
@@ -422,7 +453,7 @@ export default function SetAvailability() {
     setSaving(false);
 
     if (errorCount === 0 && successCount > 0) {
-      toast.success(`Saved weekly availability across next 4 weeks (${successCount} date sessions configured)!`);
+      toast.success(`Saved weekly availability across next 12 weeks (${successCount} date sessions configured)!`);
     } else if (errorCount > 0) {
       toast.info(`Saved ${successCount} date(s); ${errorCount} had errors.`);
     } else {
@@ -430,23 +461,23 @@ export default function SetAvailability() {
     }
   };
 
-  // Hydrate from existing availability
-  const fetchAvailability = useCallback(async (bg = false) => {
+  // Hydrate from existing availability (polling / background refresh).
+  // gen: optional request-generation token; if provided, state is only
+  // applied when it matches the current generation, preventing stale
+  // polling responses from overwriting newer Clear All hydration.
+  const fetchAvailability = useCallback(async (bg = false, gen) => {
     if (!userId) {
       setExistingAvailability([]);
       return [];
     }
     if (!bg) setAvailabilityLoading(true);
     try {
-      // Phase 8Q: the endpoint returns { Items, BookedSlots }. Older builds
-      // returned a bare array, so accept both shapes defensively.
       const raw = await API.getSitterAvailability(userId);
       const list = Array.isArray(raw)
         ? raw
         : (Array.isArray(raw?.Items) ? raw.Items : (Array.isArray(raw?.data) ? raw.data : []));
       const bookedSlots = Array.isArray(raw?.BookedSlots) ? raw.BookedSlots : [];
 
-      // Ignore any past-dated rows defensively (backend already filters them)
       const today = new Date();
       today.setHours(0, 0, 0, 0);
       const futureRows = list.filter(r => {
@@ -455,16 +486,14 @@ export default function SetAvailability() {
         return d >= today;
       });
 
+      // Only apply state if this request's generation is current.
+      if (gen !== undefined && gen !== availabilityRequestGen.current) {
+        return list;
+      }
+
       setExistingAvailability(futureRows);
 
-      // Phase 8Q: lock a (weekday, slot) cell if ANY upcoming booking in the
-      // next 4 weeks matches that weekday+slot. This is a lookahead
-      // approximation: the grid renders one date per weekday, so an exact-date
-      // match could only lock 1/28 of the booked cells. Locking the whole
-      // weekday+slot is the conservative choice — it stops the sitter from
-      // un-selecting a cell that will be booked on some occurrence of that day.
       const lockedCellPairs = new Set();
-
       const horizon = new Date(today);
       horizon.setDate(horizon.getDate() + 28); // 4 weeks
 
@@ -480,70 +509,6 @@ export default function SetAvailability() {
       });
       setLockedWeekdaySlotSet(lockedCellPairs);
 
-      if (!hydratedRef.current) {
-        hydratedRef.current = true;
-
-        if (futureRows.length === 0) {
-          setWeeklyGrid({
-            Monday: [], Tuesday: [], Wednesday: [], Thursday: [],
-            Friday: [], Saturday: [], Sunday: []
-          });
-          setMapPosition(null);
-          setMapRadiusKm(3);
-        } else {
-          // 1. Find the row from the most recent save
-          const latest = futureRows.reduce((max, r) =>
-            (!max || r.Availability_ID > max.Availability_ID) ? r : max, null);
-
-          // 2. Only keep rows from that same save (same location + radius)
-          const sameSaveRows = futureRows.filter(r =>
-            r.City === latest.City &&
-            r.Latitude === latest.Latitude &&
-            r.Longitude === latest.Longitude &&
-            r.RadiusKm === latest.RadiusKm
-          );
-
-          // 3. Hydrate the map + radius from that save.
-          // Null-guarded: a row saved without coordinates must never produce a
-          // truthy { lat: null, lng: null } position, which would drive the
-          // Leaflet marker to [null, null]. When coords are missing we leave
-          // the map at whatever it is (default Islamabad) instead.
-          if (latest.Latitude != null && latest.Longitude != null) {
-            // Pin was restored from saved data — suppress the geolocation
-            // auto-detect effect so it cannot overwrite the saved pin.
-            hydratedFromServer.current = true;
-            setMapPosition({ lat: latest.Latitude, lng: latest.Longitude });
-            setMapRadiusKm(latest.RadiusKm ?? 3);
-          }
-          // 3b. Hydrate the per-availability rate (falls back to the
-          // profile default already loaded if the row has NULL rate)
-          if (latest.HourlyRate != null && latest.HourlyRate !== '') {
-            setHourlyRate(String(latest.HourlyRate));
-          }
-
-          // 4. Hydrate the grid from those rows only
-          const emptyGrid = {
-            Monday: [], Tuesday: [], Wednesday: [], Thursday: [],
-            Friday: [], Saturday: [], Sunday: []
-          };
-          const DAY_NAMES = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-          sameSaveRows.forEach(r => {
-            const d = new Date(r.AvailableDate);
-            const dayName = DAY_NAMES[d.getDay()];
-            if (!emptyGrid[dayName].includes(r.Slot_ID)) {
-              emptyGrid[dayName].push(r.Slot_ID);
-            }
-          });
-          Object.keys(emptyGrid).forEach(k => emptyGrid[k].sort((a, b) => a - b));
-          setWeeklyGrid(emptyGrid);
-
-          // 5. Hydrate the address text field if the component has one
-          if (typeof setPreferredAreaText === 'function' && latest.City) {
-            setPreferredAreaText(latest.City);
-          }
-        }
-      }
-
       return list;
     } catch {
       return [];
@@ -551,6 +516,358 @@ export default function SetAvailability() {
       if (!bg) setAvailabilityLoading(false);
     }
   }, [userId]);
+
+  const fetchRecurringRules = useCallback(async () => {
+    if (!userId) return;
+    setRecurringRulesLoading(true);
+    try {
+      const rules = await API.getRecurringRules();
+      setRecurringRules(Array.isArray(rules) ? rules : []);
+    } catch (err) {
+      if (err?.message && err.message.includes('disabled')) {
+        setRecurringRules([]);
+      } else {
+        toast.error('Could not load recurring rules.');
+      }
+    } finally {
+      setRecurringRulesLoading(false);
+    }
+  }, [userId, toast]);
+
+  // Unified initial hydration: reads both recurring rules and concrete availability
+  // without races. Priority: durable recurring rules -> concrete availability -> empty state.
+  // gen: optional request-generation token; if provided, state is only
+  // applied when it matches the current generation.
+  const hydrateAvailabilityState = useCallback(async (gen) => {
+    if (!userId) return;
+    setAvailabilityLoading(true);
+    setRecurringRulesLoading(true);
+    try {
+      const [rawAvail, rawRules] = await Promise.all([
+        API.getSitterAvailability(userId).catch(() => null),
+        API.getRecurringRules().catch(() => null),
+      ]);
+
+      // Only apply state if this request's generation is current.
+      if (gen !== undefined && gen !== availabilityRequestGen.current) {
+        return;
+      }
+
+      // 1. Process recurring rules
+      const rulesList = Array.isArray(rawRules) ? rawRules : [];
+      setRecurringRules(rulesList);
+      const activeRules = rulesList.filter((r) => r.IsActive && !r.IsDeleted);
+
+      // 2. Process concrete availability
+      const list = Array.isArray(rawAvail)
+        ? rawAvail
+        : (Array.isArray(rawAvail?.Items) ? rawAvail.Items : (Array.isArray(rawAvail?.data) ? rawAvail.data : []));
+      const bookedSlots = Array.isArray(rawAvail?.BookedSlots) ? rawAvail.BookedSlots : [];
+
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const futureRows = list.filter((r) => {
+        const d = new Date(r.AvailableDate);
+        d.setHours(0, 0, 0, 0);
+        return d >= today;
+      });
+
+      // Re-check generation after async fetch before applying availability state.
+      if (gen !== undefined && gen !== availabilityRequestGen.current) {
+        return;
+      }
+
+      setExistingAvailability(futureRows);
+
+      // 3. Process booked lockouts
+      const lockedCellPairs = new Set();
+      const horizon = new Date(today);
+      horizon.setDate(horizon.getDate() + 28);
+      bookedSlots.forEach((b) => {
+        const d = new Date(b.JobDate);
+        if (Number.isNaN(d.getTime())) return;
+        if (d < today || d > horizon) return;
+        const key = weekdayKeyFromISO(b.JobDate);
+        const sid = Number(b.Slot_ID);
+        if (key && sid >= 1 && sid <= 8) {
+          lockedCellPairs.add(`${key}|${sid}`);
+        }
+      });
+      setLockedWeekdaySlotSet(lockedCellPairs);
+
+      // 4. Hydrate weeklyGrid, preferredAreaText, mapPosition
+      if (activeRules.length > 0) {
+        // Priority 1: Recurring weekly rules
+        const grid = {
+          Monday: [], Tuesday: [], Wednesday: [], Thursday: [],
+          Friday: [], Saturday: [], Sunday: []
+        };
+        activeRules.forEach((rule) => {
+          const dayName = WEEKDAY_NUMBER_TO_NAME[rule.Weekday];
+          if (!dayName || !grid[dayName]) return;
+          const rStart = typeof rule.StartTime === 'string' ? rule.StartTime.slice(0, 5) : '';
+          const rEnd = typeof rule.EndTime === 'string' ? rule.EndTime.slice(0, 5) : '';
+          for (const [id, t] of Object.entries(SLOT_TIME_MAP)) {
+            if (t.start === rStart && t.end === rEnd) {
+              const sid = Number(id);
+              if (!grid[dayName].includes(sid)) {
+                grid[dayName].push(sid);
+              }
+            }
+          }
+        });
+        Object.keys(grid).forEach((k) => grid[k].sort((a, b) => a - b));
+        setWeeklyGrid(grid);
+
+        // Restore preferred work area text from latest rule with city
+        const latestWithCity = [...activeRules].reverse().find((r) => r.City && r.City.trim());
+        if (latestWithCity && typeof setPreferredAreaText === 'function') {
+          setPreferredAreaText(latestWithCity.City);
+          setSelectedAreas([latestWithCity.City]);
+          try {
+            localStorage.setItem('preferredAreaText', latestWithCity.City);
+          } catch {
+            /* ignore */
+          }
+        }
+
+        // Restore map marker + radius if persisted coordinates exist (do not fabricate if null)
+        const latestWithCoords = [...activeRules].reverse().find((r) => r.Latitude != null && r.Longitude != null);
+        if (latestWithCoords) {
+          hydratedFromServer.current = true;
+          setMapPosition({ lat: latestWithCoords.Latitude, lng: latestWithCoords.Longitude });
+          setMapRadiusKm(latestWithCoords.RadiusKm ?? 3);
+        }
+
+        // Restore hourly rate
+        const latestWithRate = [...activeRules].reverse().find((r) => r.HourlyRate != null && Number(r.HourlyRate) > 0);
+        if (latestWithRate) {
+          setHourlyRate(String(latestWithRate.HourlyRate));
+        }
+      } else if (futureRows.length > 0) {
+        // Priority 2: Concrete availability rows
+        const latest = futureRows.reduce((max, r) =>
+          (!max || r.Availability_ID > max.Availability_ID) ? r : max, null);
+
+        const sameSaveRows = futureRows.filter(r =>
+          r.City === latest.City &&
+          r.Latitude === latest.Latitude &&
+          r.Longitude === latest.Longitude &&
+          r.RadiusKm === latest.RadiusKm
+        );
+
+        if (latest.Latitude != null && latest.Longitude != null) {
+          hydratedFromServer.current = true;
+          setMapPosition({ lat: latest.Latitude, lng: latest.Longitude });
+          setMapRadiusKm(latest.RadiusKm ?? 3);
+        }
+        if (latest.HourlyRate != null && latest.HourlyRate !== '') {
+          setHourlyRate(String(latest.HourlyRate));
+        }
+
+        const emptyGrid = {
+          Monday: [], Tuesday: [], Wednesday: [], Thursday: [],
+          Friday: [], Saturday: [], Sunday: []
+        };
+        const DAY_NAMES = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+        sameSaveRows.forEach(r => {
+          const d = new Date(r.AvailableDate);
+          const dayName = DAY_NAMES[d.getDay()];
+          if (!emptyGrid[dayName].includes(r.Slot_ID)) {
+            emptyGrid[dayName].push(r.Slot_ID);
+          }
+        });
+        Object.keys(emptyGrid).forEach(k => emptyGrid[k].sort((a, b) => a - b));
+        setWeeklyGrid(emptyGrid);
+
+        if (typeof setPreferredAreaText === 'function' && latest.City) {
+          setPreferredAreaText(latest.City);
+        }
+      } else {
+        // Priority 3: Neither exists -> clean empty state
+        setWeeklyGrid({
+          Monday: [], Tuesday: [], Wednesday: [], Thursday: [],
+          Friday: [], Saturday: [], Sunday: []
+        });
+        setMapPosition(null);
+        setMapRadiusKm(3);
+      }
+
+      hydratedRef.current = true;
+    } catch {
+      // Graceful degradation
+    } finally {
+      setAvailabilityLoading(false);
+      setRecurringRulesLoading(false);
+    }
+  }, [userId]);
+
+  const saveRecurringRules = async () => {
+    if (!userId) return;
+    const hasSlots = Object.values(weeklyGrid).some((arr) => arr && arr.length > 0);
+    if (!hasSlots) {
+      toast.warning('Please select at least one time slot in the weekly schedule.');
+      return;
+    }
+
+    const primaryCity = preferredAreaText || selectedAreas[0] || 'Lahore';
+    const parsedRate = hourlyRate !== '' && !Number.isNaN(Number(hourlyRate)) ? Number(hourlyRate) : undefined;
+    const now = new Date();
+    const effectiveStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const effectiveEnd = '9999-12-31'; // Indefinite weekly recurring rule until changed/deactivated
+
+    const ruleDtos = [];
+    for (const dayKey of Object.keys(weeklyGrid)) {
+      const slots = weeklyGrid[dayKey];
+      if (!slots || slots.length === 0) continue;
+
+      const weekday = WEEKDAY_NAME_TO_NUMBER[dayKey];
+      if (weekday === undefined) continue;
+
+      for (const slotId of slots) {
+        const time = SLOT_TIME_MAP[slotId];
+        if (!time) continue;
+        ruleDtos.push({
+          SitterId: userId,
+          Weekday: weekday,
+          StartTime: time.start,
+          EndTime: time.end,
+          EffectiveStart: effectiveStart,
+          EffectiveEnd: effectiveEnd,
+          City: primaryCity,
+          Latitude: mapPosition?.lat ?? null,
+          Longitude: mapPosition?.lng ?? null,
+          RadiusKm: mapRadiusKm ?? 3,
+          HourlyRate: parsedRate,
+          IsActive: true,
+        });
+      }
+    }
+
+    if (ruleDtos.length === 0) {
+      toast.warning('No valid recurring rules to save.');
+      return;
+    }
+
+    setRecurringRulesLoading(true);
+    let existingList = [];
+    try {
+      const rules = await API.getRecurringRules();
+      existingList = Array.isArray(rules) ? rules : [];
+      setRecurringRules(existingList);
+    } catch (err) {
+      if (err?.message && err.message.includes('disabled')) {
+        toast.info('Recurring rules are not enabled on this server yet.');
+        setRecurringRulesLoading(false);
+        return;
+      }
+      // If fetching fails for other reasons, proceed with empty existingList
+    }
+
+    // Helper to check if a requested rule already exists among active rules
+    const isExactExistingMatch = (dto, existing) => {
+      return existing.some((r) => {
+        if (!r.IsActive) return false;
+        if (Number(r.Weekday) !== Number(dto.Weekday)) return false;
+        const rStart = typeof r.StartTime === 'string' ? r.StartTime.slice(0, 5) : '';
+        const rEnd = typeof r.EndTime === 'string' ? r.EndTime.slice(0, 5) : '';
+        const dStart = typeof dto.StartTime === 'string' ? dto.StartTime.slice(0, 5) : '';
+        const dEnd = typeof dto.EndTime === 'string' ? dto.EndTime.slice(0, 5) : '';
+        return rStart === dStart && rEnd === dEnd;
+      });
+    };
+
+    const toCreate = [];
+    let skippedCount = 0;
+
+    for (const dto of ruleDtos) {
+      if (isExactExistingMatch(dto, existingList)) {
+        skippedCount += 1;
+      } else {
+        toCreate.push(dto);
+      }
+    }
+
+    if (toCreate.length === 0) {
+      toast.info(`All ${skippedCount} selected weekly schedule rule(s) already exist.`);
+      setRecurringRulesLoading(false);
+      return;
+    }
+
+    let successCount = 0;
+    let errorCount = 0;
+    const errorDetails = [];
+
+    for (const dto of toCreate) {
+      try {
+        await API.createRecurringRule(dto);
+        successCount += 1;
+      } catch (err) {
+        errorCount += 1;
+        const errMsg = err?.message || 'unknown error';
+        if (errMsg.includes('disabled')) {
+          toast.info('Recurring rules are not enabled on this server yet.');
+          break;
+        }
+        errorDetails.push(`${WEEKDAY_NUMBER_TO_NAME[dto.Weekday]} ${dto.StartTime}–${dto.EndTime}: ${errMsg}`);
+      }
+    }
+
+    try {
+      await fetchRecurringRules();
+    } catch {
+      /* ignore */
+    }
+    setRecurringRulesLoading(false);
+
+    if (errorCount === 0 && successCount > 0) {
+      if (skippedCount > 0) {
+        toast.success(`Saved ${successCount} new weekly rule(s); ${skippedCount} already existed and were kept.`);
+      } else {
+        toast.success(`Saved all ${successCount} weekly recurring rule(s). Active until you change or deactivate them.`);
+      }
+    } else if (successCount > 0 && errorCount > 0) {
+      toast.warning(
+        `Saved ${successCount} rule(s); ${errorCount} failed${skippedCount > 0 ? `, ${skippedCount} already existed` : ''}.`
+      );
+    } else if (errorCount > 0 && successCount === 0) {
+      toast.error(
+        `Could not save recurring rules (${errorCount} failed${skippedCount > 0 ? `, ${skippedCount} already existed` : ''}).`
+      );
+    }
+  };
+
+  const toggleRecurringRuleActive = async (rule) => {
+    if (!userId || !rule?.RuleId) return;
+    const nextActive = !rule.IsActive;
+    try {
+      await API.setRecurringRuleActive(rule.RuleId, nextActive);
+      toast.success(
+        nextActive
+          ? 'Recurring rule activated for future unbooked dates.'
+          : 'Recurring rule paused for future unbooked dates. Confirmed bookings remain preserved.'
+      );
+      await fetchRecurringRules();
+    } catch {
+      toast.error('Could not update recurring rule status.');
+    }
+  };
+
+  const deleteRecurringRule = async (ruleId) => {
+    if (!userId) return;
+    if (!window.confirm('Delete this recurring rule?')) return;
+    try {
+      await API.deleteRecurringRule(ruleId);
+      toast.success('Recurring rule deleted.');
+      await fetchRecurringRules();
+    } catch {
+      toast.error('Could not delete recurring rule.');
+    }
+  };
+
+
+
+  // ---- Recurring weekly availability rules (hydration on mount) ----
 
   useEffect(() => {
     // Reset the one-shot hydration guard so every fresh mount re-hydrates the
@@ -560,24 +877,40 @@ export default function SetAvailability() {
     let cancelled = false;
 
     const run = async () => {
-      if (!cancelled) await fetchAvailability(false);
+      if (!cancelled) await hydrateAvailabilityState();
     };
     run();
 
     const intervalId = setInterval(() => {
-      if (!cancelled) fetchAvailability(true);
+      if (!cancelled) {
+        // Capture generation before starting this polling request so stale
+        // responses cannot overwrite newer Clear All hydration.
+        const pollGen = availabilityRequestGen.current;
+        fetchAvailability(true, pollGen);
+        if (userId) {
+          API.getRecurringRules()
+            .then((rules) => {
+              if (!cancelled && Array.isArray(rules) && pollGen === availabilityRequestGen.current) {
+                setRecurringRules(rules);
+              }
+            })
+            .catch(() => {
+              // Silent — background poll failures don't disturb the UI.
+            });
+        }
+      }
     }, 5000);
 
     return () => {
       cancelled = true;
       clearInterval(intervalId);
     };
-  }, [userId, fetchAvailability]);
+  }, [userId, hydrateAvailabilityState, fetchAvailability]);
 
-  const availabilitySummary =
-    existingAvailability.length > 0
-      ? `${existingAvailability.length} saved slot(s) • auto-refreshes every 5s`
-      : 'No saved availability yet';
+  const hasAnyAvailability = existingAvailability.length > 0 || recurringRules.length > 0;
+  const availabilitySummary = hasAnyAvailability
+    ? `${existingAvailability.length + recurringRules.length} saved slot(s)/rule(s) • auto-refreshes every 5s`
+    : 'You haven\'t added your weekly schedule yet.';
 
   return (
     <div className={styles.availContainer}>
@@ -591,7 +924,8 @@ export default function SetAvailability() {
       </header>
 
       <p className={styles.subtitle}>
-        Select your recurring weekly availability to automatically accept booking requests.
+        Choose the days and times you're regularly available to babysit. Parents can find you
+        when searching for care on those days.
       </p>
 
       {/* Existing availability summary (refreshed every 5s) */}
@@ -604,6 +938,8 @@ export default function SetAvailability() {
           border: '1px solid var(--color-surface-sunken)',
           borderRadius: '14px',
           padding: '8px 12px',
+
+
           boxShadow: '0 2px 8px rgb(var(--ink-rgb) / 0.04)',
         }}
       >
@@ -808,6 +1144,91 @@ export default function SetAvailability() {
       >
         {saving ? 'Saving...' : lockoutUntil ? 'Locked — resume later' : 'Save Availability'}
       </button>
+
+      {/* Save Weekly Availability button — durable weekly rule (requires EnableRecurringRules=true on backend) */}
+      <button
+        type="button"
+        className={styles.saveBtn}
+        onClick={saveRecurringRules}
+        disabled={saving || recurringRulesLoading || !!lockoutUntil}
+        style={{ marginLeft: '8px', background: 'var(--color-secondary)' }}
+      >
+        {recurringRulesLoading ? 'Saving Weekly Availability...' : 'Save Weekly Availability'}
+      </button>
+
+      {/* Recurring rules section (collapsed by default) */}
+      <div style={{ marginTop: '16px', borderTop: '1px solid var(--color-border)', paddingTop: '12px' }}>
+        <button
+          type="button"
+          onClick={() => setShowRecurringRules(!showRecurringRules)}
+          style={{
+            background: 'none', border: 'none', color: 'var(--color-primary)',
+            fontWeight: 600, fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px',
+          }}
+        >
+          {showRecurringRules ? '▲' : '▾'} My Weekly Schedule ({recurringRules.length})
+        </button>
+
+        {showRecurringRules && (
+          <div style={{ marginTop: '10px', padding: '12px', background: 'var(--color-surface-muted)', borderRadius: '8px' }}>
+            {recurringRules.length === 0 && (
+              <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: '0' }}>
+                You haven't added your weekly schedule yet.
+              </p>
+            )}
+            {recurringRules.length > 0 && (
+              <div>
+                <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: '0 0 8px 0' }}>
+                  Your weekly schedule repeats every week:
+                </p>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {recurringRules.map((rule) => (
+                    <div
+                      key={rule.RuleId}
+                      style={{
+                        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                        padding: '6px 8px', background: 'var(--color-surface)', borderRadius: '6px',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <span style={{ color: 'var(--color-text)' }}>
+                        {WEEKDAY_NUMBER_TO_NAME[rule.Weekday]} {rule.StartTime}–{rule.EndTime}
+                        {' • '}
+                        {rule.City || '—'}
+                        {' • '}
+                        {rule.IsActive ? 'Active' : 'Inactive'}
+                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <button
+                          type="button"
+                          onClick={() => toggleRecurringRuleActive(rule)}
+                          style={{
+                            background: 'none', border: '1px solid var(--color-border)', borderRadius: '4px',
+                            color: rule.IsActive ? 'var(--color-warning-strong)' : 'var(--color-primary)',
+                            fontSize: '11px', cursor: 'pointer', padding: '3px 8px', fontWeight: 600,
+                          }}
+                        >
+                          {rule.IsActive ? 'Pause' : 'Activate'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteRecurringRule(rule.RuleId)}
+                          style={{
+                            background: 'none', border: 'none', color: 'var(--color-danger)',
+                            fontSize: '12px', cursor: 'pointer', padding: '4px',
+                          }}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Custom Confirm Modal — Clear All */}
       {showClearConfirm && (

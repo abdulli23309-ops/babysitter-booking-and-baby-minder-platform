@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Data.Entity;
+using System.Data.SqlClient;
 using System.Linq;
 using WebApplication2.DTOs;
 using WebApplication2.Enums;
@@ -49,15 +51,16 @@ namespace WebApplication2.Services.Implementations
             if (invalidSlots.Any())
                 throw new ArgumentException($"One or more time slot IDs are invalid: {string.Join(", ", invalidSlots)}", nameof(dto));
 
-            // Rule A: reject any slot that already has an Assigned or InProgress job for this sitter
+            // Rule A: reject any slot that already has an Assigned or InProgress or SitterArrived job for this sitter
             string assignedStatus   = JobStatus.Assigned.ToDisplayString();
             string inProgressStatus = JobStatus.InProgress.ToDisplayString();
+            string arrivedStatus    = JobStatus.SitterArrived.ToDisplayString();
 
             var lockedSlots = (from j in _db.Jobs
                                join js in _db.JobTimeSlots on j.Job_ID equals js.Job_ID
                                where !j.IsDeleted
                                   && j.AssignedSitter_ID == dto.SitterId
-                                  && (j.Status == assignedStatus || j.Status == inProgressStatus)
+                                  && (j.Status == assignedStatus || j.Status == inProgressStatus || j.Status == arrivedStatus)
                                   && DbFunctions.TruncateTime(j.JobDate) == DbFunctions.TruncateTime(dto.Date)
                                   && js.Slot_ID.HasValue
                                   && dto.SlotIds.Contains(js.Slot_ID.Value)
@@ -136,12 +139,13 @@ namespace WebApplication2.Services.Implementations
 
             string assignedStatus   = JobStatus.Assigned.ToDisplayString();
             string inProgressStatus = JobStatus.InProgress.ToDisplayString();
+            string arrivedStatus    = JobStatus.SitterArrived.ToDisplayString();
 
             var booked = (from j in _db.Jobs
                           join js in _db.JobTimeSlots on j.Job_ID equals js.Job_ID
                           where !j.IsDeleted
                              && j.AssignedSitter_ID == sitterId
-                             && (j.Status == assignedStatus || j.Status == inProgressStatus)
+                             && (j.Status == assignedStatus || j.Status == inProgressStatus || j.Status == arrivedStatus)
                              && js.Slot_ID.HasValue
                           select new { j.Job_ID, JobDate = DbFunctions.TruncateTime(j.JobDate), SlotId = js.Slot_ID.Value })
                          .ToList();
@@ -192,7 +196,7 @@ namespace WebApplication2.Services.Implementations
             };
         }
 
-        public int ClearAllAvailability(int sitterId)
+        public ClearAllResult ClearAllAvailability(int sitterId)
         {
             if (sitterId <= 0)
                 throw new ArgumentException("Sitter ID must be a positive integer.", nameof(sitterId));
@@ -203,6 +207,24 @@ namespace WebApplication2.Services.Implementations
                 throw new ArgumentException("Babysitter not found or inactive.", nameof(sitterId));
 
             var today = DateTime.Today;
+
+            using (var tx = _db.Database.BeginTransaction())
+            {
+                try
+                {
+                    return ClearAllAvailabilityWithinTransaction(sitterId, today, tx);
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
+                }
+            }
+        }
+
+        private ClearAllResult ClearAllAvailabilityWithinTransaction(int sitterId, DateTime today, System.Data.Entity.DbContextTransaction tx)
+        {
+            // Identify eligible concrete availability rows (future, non-deleted, not locked)
             var toDelete = _db.SitterAvailabilities
                 .Where(sa => sa.Sitter_ID == sitterId
                           && !sa.IsDeleted
@@ -211,35 +233,91 @@ namespace WebApplication2.Services.Implementations
 
             string assignedStatus   = JobStatus.Assigned.ToDisplayString();
             string inProgressStatus = JobStatus.InProgress.ToDisplayString();
+            string arrivedStatus    = JobStatus.SitterArrived.ToDisplayString();
 
+            // Protected bookings: jobs with Assigned/InProgress/SitterArrived status
             var booked = (from j in _db.Jobs
                           join js in _db.JobTimeSlots on j.Job_ID equals js.Job_ID
                           where !j.IsDeleted
                              && j.AssignedSitter_ID == sitterId
-                             && (j.Status == assignedStatus || j.Status == inProgressStatus)
+                             && (j.Status == assignedStatus || j.Status == inProgressStatus || j.Status == arrivedStatus)
                              && js.Slot_ID.HasValue
                           select new { j.Job_ID, JobDate = DbFunctions.TruncateTime(j.JobDate), SlotId = js.Slot_ID.Value })
                          .ToList();
 
-            int deletedCount = 0;
+            // Protected reservations: Accepted/Hired invitations for this sitter.
+            // JobInvitation lives outside EDMX, queried via raw SQL
+            var acceptedOrHiredInvitations = _db.Database.SqlQuery<InvitationSlotRow>(
+                @"SELECT DISTINCT CAST(j.JobDate AS DATE) AS JobDate, js.Slot_ID AS SlotId
+                  FROM JobInvitation i
+                  INNER JOIN Job j ON j.Job_ID = i.Job_ID
+                  INNER JOIN JobTimeSlot js ON js.Job_ID = j.Job_ID
+                  WHERE j.IsDeleted = 0
+                    AND i.Sitter_ID = @p0
+                    AND (i.Status = 'Accepted' OR i.Status = 'Hired')
+                    AND js.Slot_ID IS NOT NULL",
+                new SqlParameter("@p0", SqlDbType.Int) { Value = sitterId }).ToList();
+
+            int concreteDeleted = 0;
+            int concretePreserved = 0;
             foreach (var sa in toDelete)
             {
-                bool isLocked = booked.Any(b =>
+                bool isLockedByJob = booked.Any(b =>
                     b.JobDate?.Date == sa.AvailableDate?.Date &&
                     b.SlotId == sa.Slot_ID);
 
-                if (isLocked)
+                bool isLockedByInvitation = acceptedOrHiredInvitations.Any(r =>
+                    r.JobDate?.Date == sa.AvailableDate?.Date &&
+                    r.SlotId == sa.Slot_ID);
+
+                if (isLockedByJob || isLockedByInvitation)
+                {
+                    concretePreserved++;
                     continue;
+                }
 
                 sa.IsDeleted = true;
-                deletedCount++;
+                concreteDeleted++;
+            }
+
+            // Identify eligible recurring rules (future, active, non-deleted)
+            // Scope: IsDeleted = 0 AND IsActive = 1 AND EffectiveEnd >= today
+            // No table references Rule_ID via foreign key, so soft-deleting rules
+            // cannot affect committed bookings, invitations, or historical records.
+            var recurringRulesToDelete = _db.Database.SqlQuery<int>(
+                @"SELECT Rule_ID FROM SitterRecurringRule
+                  WHERE Sitter_ID = @p0
+                    AND IsDeleted = 0
+                    AND IsActive = 1
+                    AND EffectiveEnd >= @p1",
+                new SqlParameter("@p0", SqlDbType.Int) { Value = sitterId },
+                new SqlParameter("@p1", SqlDbType.Date) { Value = today })
+                .ToList();
+
+            int recurringDeleted = 0;
+            foreach (var ruleId in recurringRulesToDelete)
+            {
+                _db.Database.ExecuteSqlCommand(
+                    @"UPDATE SitterRecurringRule SET IsDeleted = 1, UpdatedAt = SYSUTCDATETIME()
+                      WHERE Rule_ID = @p0 AND Sitter_ID = @p1 AND IsDeleted = 0 AND IsActive = 1",
+                    new SqlParameter("@p0", SqlDbType.Int) { Value = ruleId },
+                    new SqlParameter("@p1", SqlDbType.Int) { Value = sitterId });
+                recurringDeleted++;
             }
 
             _db.SaveChanges();
-            return deletedCount;
+            tx.Commit();
+
+            return new ClearAllResult
+            {
+                ConcreteDeleted = concreteDeleted,
+                ConcretePreserved = concretePreserved,
+                RecurringDeleted = recurringDeleted,
+                TotalDeleted = concreteDeleted + recurringDeleted
+            };
         }
 
-                public Dictionary<int, SitterAvailabilityCoordsDto> GetAvailabilityLocations(IEnumerable<int> availabilityIds)
+        public Dictionary<int, SitterAvailabilityCoordsDto> GetAvailabilityLocations(IEnumerable<int> availabilityIds)
         {
             var ids = availabilityIds.Distinct().ToList();
             if (!ids.Any())
@@ -256,6 +334,12 @@ namespace WebApplication2.Services.Implementations
 
             var rows = _db.Database.SqlQuery<SitterAvailabilityCoordsDto>(sql, pars).ToList();
             return rows.ToDictionary(r => r.Availability_ID, r => r);
+        }
+
+        private class InvitationSlotRow
+        {
+            public DateTime? JobDate { get; set; }
+            public int SlotId { get; set; }
         }
 
         public void Dispose()

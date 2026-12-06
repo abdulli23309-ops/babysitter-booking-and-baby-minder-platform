@@ -4,141 +4,136 @@ using System.Web.Http.Dependencies;
 using WebApplication2.Controllers;
 using WebApplication2.Services.Implementations;
 using WebApplication2.Services.Interfaces;
+using WebApplication2.Models;
 
 namespace WebApplication2.Infrastructure
 {
-    /// <summary>
-    /// Lightweight dependency resolver for Web API controllers and extracted services.
-    /// Does not introduce external IoC containers while allowing constructor injection.
-    /// </summary>
     public class SimpleDependencyResolver : IDependencyResolver
     {
         public IDependencyScope BeginScope()
         {
-            return this;
+            return new RequestScope();
         }
 
         public object GetService(Type serviceType)
         {
             if (serviceType == typeof(MatchingController))
-            {
                 return new MatchingController(new AvailabilityService(), new MatchingService(), new RecurringAvailabilityService());
-            }
+            if (serviceType == typeof(ParentController))
+                return new ParentController(new AccountService(), new ChildService(), new JobService(), new JobInvitationService());
+            if (serviceType == typeof(BabysitterController))
+                return new BabysitterController(new AccountService());
+            if (serviceType == typeof(ChildrenController))
+                return new ChildrenController(new ChildService());
+            if (serviceType == typeof(JobsController))
+                return new JobsController(new JobService());
+            if (serviceType == typeof(BidsController))
+                return new BidsController(new BidService());
+            if (serviceType == typeof(ReviewController))
+                return new ReviewController(new ReviewService());
+            if (serviceType == typeof(NotificationsController))
+                return new NotificationsController(new NotificationService());
+            if (serviceType == typeof(MonitoringController))
+                return new MonitoringController(new MonitoringService(), new CryIncidentService(), new GuardianConnectionService());
+            if (serviceType == typeof(ImageController))
+                return new ImageController(new ImageService());
+            if (serviceType == typeof(IAvailabilityService)) return new AvailabilityService();
+            if (serviceType == typeof(IRecurringAvailabilityService)) return new RecurringAvailabilityService();
+            if (serviceType == typeof(IMatchingService)) return new MatchingService();
+            if (serviceType == typeof(IAccountService)) return new AccountService();
+            if (serviceType == typeof(IChildService)) return new ChildService();
+            if (serviceType == typeof(IJobService)) return new JobService();
+            if (serviceType == typeof(IBidService)) return new BidService();
+            if (serviceType == typeof(IReviewService)) return new ReviewService();
+            if (serviceType == typeof(INotificationService)) return new NotificationService();
+        if (serviceType == typeof(FamilyController))
+            return new FamilyController(new FamilyService(), new CryEscalationService(), new SoothingMediaService());
+        if (serviceType == typeof(IFamilyService)) return new FamilyService();
+        if (serviceType == typeof(ICryEscalationService)) return new CryEscalationService();
+        if (serviceType == typeof(ISoothingMediaService)) return new SoothingMediaService();
+        return null;
+        }
 
+        public IEnumerable<object> GetServices(Type serviceType)
+        {
+            return new List<object>();
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+
+    public class RequestScope : IDependencyScope, IDisposable
+    {
+        private readonly BabySitterBooking_and_BabyMinderEntities _db;
+        private readonly bool _ownsContext;
+
+        public RequestScope(bool ownsContext = true)
+        {
+            _db = new BabySitterBooking_and_BabyMinderEntities();
+            _ownsContext = ownsContext;
+        }
+
+        public object GetService(Type serviceType)
+        {
+            if (serviceType == typeof(JobService) || serviceType == typeof(IJobService))
+                return new JobService();
+            if (serviceType == typeof(JobInvitationService) || serviceType == typeof(IJobInvitationService))
+                return new JobInvitationService(_db, ownsContext: false);
+            if (serviceType == typeof(BidService) || serviceType == typeof(IBidService))
+                return new BidService();
+            if (serviceType == typeof(BookingConsistencyHelper) || serviceType == typeof(IBookingConsistency))
+                return new BookingConsistencyHelper(_db, new AvailabilityEvaluator(_db, ownsContext: false, featureEnabledOverride: null));
             if (serviceType == typeof(ParentController))
             {
-                return new ParentController(new AccountService(), new ChildService(), new JobService());
+                var accountService = new AccountService();
+                var childService = new ChildService();
+                var jobService = new JobService(_db, ownsContext: false);
+                var invitationService = new JobInvitationService(_db, ownsContext: false);
+                return new ParentController(accountService, childService, jobService, invitationService);
             }
-
-            if (serviceType == typeof(BabysitterController))
-            {
-                return new BabysitterController(new AccountService());
-            }
-
-            if (serviceType == typeof(ChildrenController))
-            {
-                return new ChildrenController(new ChildService());
-            }
-
             if (serviceType == typeof(JobsController))
-            {
-                return new JobsController(new JobService());
-            }
-
+                return new JobsController(new JobService(_db, ownsContext: false));
             if (serviceType == typeof(BidsController))
-            {
-                return new BidsController(new BidService());
-            }
+                return new BidsController(new BidService(_db, ownsContext: false));
+            if (serviceType == typeof(JobInvitationsController))
+                return new JobInvitationsController(new JobInvitationService(_db, ownsContext: false));
+            if (serviceType == typeof(SitterInvitationsController))
+                return new SitterInvitationsController(new JobInvitationService(_db, ownsContext: false));
 
+            if (serviceType == typeof(MatchingController))
+                return new MatchingController(new AvailabilityService(), new MatchingService(), new RecurringAvailabilityService());
+            if (serviceType == typeof(BabysitterController))
+                return new BabysitterController(new AccountService());
+            if (serviceType == typeof(ChildrenController))
+                return new ChildrenController(new ChildService());
             if (serviceType == typeof(ReviewController))
-            {
                 return new ReviewController(new ReviewService());
-            }
-
             if (serviceType == typeof(NotificationsController))
-            {
                 return new NotificationsController(new NotificationService());
-            }
-
-            // PHASE 11 REMOVAL: the legacy CryDetectionController (api/cry-detection)
-            // and its CryAlertService are gone. That path inserted cry alerts
-            // through the STALE EDMX CryAlert mapping, leaving
-            // NextEscalationDueAt = NULL so the sweeper could never escalate or
-            // notify them - a silent false-success pipeline. The single live cry
-            // pipeline is now MonitoringController -> CryIncidentService, which
-            // writes the same CryAlert TABLE with parameterized raw SQL and owns
-            // incident creation, T+5, T+15, acknowledgement, resolution and
-            // dedupe. Do not reintroduce a second cry pipeline here.
-
             if (serviceType == typeof(MonitoringController))
-            {
-                return new MonitoringController(
-                    new MonitoringService(), new CryIncidentService(), new GuardianConnectionService());
-            }
-
+                return new MonitoringController(new MonitoringService(), new CryIncidentService(), new GuardianConnectionService());
             if (serviceType == typeof(ImageController))
-            {
                 return new ImageController(new ImageService());
-            }
 
-            if (serviceType == typeof(IAvailabilityService))
+            if (serviceType == typeof(IAvailabilityService)) return new AvailabilityService();
+            if (serviceType == typeof(IRecurringAvailabilityService)) return new RecurringAvailabilityService();
+            if (serviceType == typeof(IMatchingService)) return new MatchingService();
+            if (serviceType == typeof(IAccountService)) return new AccountService();
+            if (serviceType == typeof(IChildService)) return new ChildService();
+            if (serviceType == typeof(IRecurringRuleService)) return new RecurringRuleService();
+            if (serviceType == typeof(IReviewService)) return new ReviewService();
+            if (serviceType == typeof(INotificationService)) return new NotificationService();
+            if (serviceType == typeof(FamilyController))
             {
-                return new AvailabilityService();
+                return new FamilyController(new FamilyService(_db, ownsContext: false),
+                    new CryEscalationService(_db, ownsContext: false),
+                    new SoothingMediaService(_db, ownsContext: false));
             }
-
-            if (serviceType == typeof(IRecurringAvailabilityService))
-            {
-                return new RecurringAvailabilityService();
-            }
-
-            if (serviceType == typeof(IMatchingService))
-            {
-                return new MatchingService();
-            }
-
-            if (serviceType == typeof(IAccountService))
-            {
-                return new AccountService();
-            }
-
-            if (serviceType == typeof(IChildService))
-            {
-                return new ChildService();
-            }
-
-            if (serviceType == typeof(IJobService))
-            {
-                return new JobService();
-            }
-
-            if (serviceType == typeof(IBidService))
-            {
-                return new BidService();
-            }
-
-            if (serviceType == typeof(IReviewService))
-            {
-                return new ReviewService();
-            }
-
-            if (serviceType == typeof(INotificationService))
-            {
-                return new NotificationService();
-            }
-
-            // PHASE 11 REMOVAL: ICryAlertService / CryAlertService registration
-            // removed with the legacy api/cry-detection pipeline. Cry incident
-            // behaviour now lives solely in ICryIncidentService / CryIncidentService.
-
-            if (serviceType == typeof(IMonitoringService))
-            {
-                return new MonitoringService();
-            }
-
-            if (serviceType == typeof(IImageService))
-            {
-                return new ImageService();
-            }
+            if (serviceType == typeof(IFamilyService)) return new FamilyService(_db, ownsContext: false);
+            if (serviceType == typeof(ICryEscalationService)) return new CryEscalationService(_db, ownsContext: false);
+            if (serviceType == typeof(ISoothingMediaService)) return new SoothingMediaService(_db, ownsContext: false);
 
             return null;
         }
@@ -150,6 +145,8 @@ namespace WebApplication2.Infrastructure
 
         public void Dispose()
         {
+            if (_ownsContext && _db != null)
+                _db.Dispose();
         }
     }
 }

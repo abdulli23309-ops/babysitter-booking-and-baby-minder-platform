@@ -268,6 +268,34 @@
   -webkit-backdrop-filter: blur(14px);
 }
 
+.resolutionBanner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 4px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #065F46;
+  font-size: 0.85rem;
+  line-height: 1.35;
+}
+
+.resolutionIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #10B981;
+  color: #FFFFFF;
+  font-weight: 700;
+  font-size: 0.75rem;
+  flex-shrink: 0;
+}
+
 .actionArea {
   position: sticky;
   bottom: 0;
@@ -333,4 +361,93 @@
 @keyframes livePulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.55; }
+}
+
+/* --- Phase 5 Fallback Playback Overlay --- */
+.fallbackOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(15, 23, 42, 0.88);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #F8FAFC;
+  text-align: center;
+  animation: fadeIn 0.3s ease-out;
+}
+
+.fallbackCard {
+  width: 100%;
+  max-width: 420px;
+  padding: 24px 20px;
+  background: rgba(30, 41, 59, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 16px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.fallbackTitle {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: #F8FAFC;
+}
+
+.fallbackSubtitle {
+  margin: 0;
+  font-size: 0.85rem;
+  color: #94A3B8;
+}
+
+.fallbackVideo {
+  width: 100%;
+  max-height: 220px;
+  border-radius: 10px;
+  background: #000;
+  outline: none;
+}
+
+.fallbackBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px 24px;
+  border-radius: 999px;
+  border: none;
+  background: #6366F1;
+  color: #FFFFFF;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.2s;
+}
+
+.fallbackBtn:hover {
+  background: #4F46E5;
+}
+
+.fallbackDismissBtn {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  color: #94A3B8;
+  font-size: 0.85rem;
+  padding: 6px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  margin-top: 8px;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: scale(0.98); }
+  to { opacity: 1; transform: scale(1); }
 }

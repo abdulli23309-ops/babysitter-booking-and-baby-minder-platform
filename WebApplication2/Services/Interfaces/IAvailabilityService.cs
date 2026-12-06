@@ -7,7 +7,7 @@ namespace WebApplication2.Services.Interfaces
     {
         void SaveAvailability(AvailabilityDto dto);
         SitterAvailabilityResponseDto GetSitterAvailability(int sitterId);
-        int ClearAllAvailability(int sitterId);
+        ClearAllResult ClearAllAvailability(int sitterId);
 
         Dictionary<int, SitterAvailabilityCoordsDto> GetAvailabilityLocations(IEnumerable<int> availabilityIds);
     }

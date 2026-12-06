@@ -29,8 +29,19 @@ namespace WebApplication2.Services.Implementations
             if (parentId <= 0)
                 throw new ArgumentException("Parent ID must be a positive integer.");
 
+            var childIds = _db.Database.SqlQuery<int>(
+                @"SELECT DISTINCT c.Child_ID 
+                  FROM Child c
+                  WHERE c.IsDeleted = 0 
+                    AND (c.Parent_ID = @p0 
+                         OR EXISTS (SELECT 1 FROM ChildGuardian cg WHERE cg.Child_ID = c.Child_ID AND cg.Parent_ID = @p0 AND cg.IsDeleted = 0))",
+                parentId).ToList();
+
+            if (!childIds.Any())
+                return new List<ChildDto>();
+
             return _db.Children
-                .Where(c => c.Parent_ID == parentId && !c.IsDeleted)
+                .Where(c => childIds.Contains(c.Child_ID) && !c.IsDeleted)
                 .Select(c => new ChildDto
                 {
                     Child_ID = c.Child_ID,
@@ -143,6 +154,21 @@ namespace WebApplication2.Services.Implementations
 
             _db.Children.Add(child);
             _db.SaveChanges();
+
+            // Phase 2: Upsert primary ChildGuardian record for this child and parent.
+            _db.Database.ExecuteSqlCommand(
+                @"IF EXISTS (SELECT 1 FROM dbo.ChildGuardian WITH (UPDLOCK, HOLDLOCK) WHERE Child_ID = @p0 AND Parent_ID = @p1)
+                  BEGIN
+                      UPDATE dbo.ChildGuardian 
+                      SET IsDeleted = 0, Relation = 'Parent', IsPrimary = 1
+                      WHERE Child_ID = @p0 AND Parent_ID = @p1;
+                  END
+                  ELSE
+                  BEGIN
+                      INSERT INTO dbo.ChildGuardian (Child_ID, Parent_ID, Relation, IsPrimary, CanApprovePause, IsDeleted)
+                      VALUES (@p0, @p1, 'Parent', 1, 0, 0);
+                  END",
+                child.Child_ID, dto.ParentId);
 
             return new ChildOperationResult
             {

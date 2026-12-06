@@ -102,84 +102,96 @@ namespace WebApplication2.Services.Implementations
             if (bidId <= 0)
                 throw new ArgumentException("Bid ID must be a positive integer.");
 
-            var bid = _db.Bids.FirstOrDefault(b => b.Bid_ID == bidId && !b.IsDeleted);
-            if (bid == null)
-                throw new KeyNotFoundException("Bid not found.");
-
-            var job = _db.Jobs.FirstOrDefault(j => j.Job_ID == bid.Job_ID && !j.IsDeleted);
-            if (job == null)
-                throw new KeyNotFoundException("Associated job not found.");
-
-            if (job.Parent_ID != currentUserId)
-                throw new UnauthorizedAccessException("Access denied: you may only accept bids for your own jobs.");
-
-            if (bid.BidStatus != BidStatus.Pending.ToDisplayString())
-                throw new InvalidOperationException($"Cannot accept bid with status '{bid.BidStatus}'.");
-
-            if (job.Status != JobStatus.Open.ToDisplayString())
-                throw new InvalidOperationException("Job is no longer open.");
-
-            // Rule D: block acceptance if the sitter already has an overlapping
-            // assigned or in-progress job (commute buffer included).
-            var slotIds = _db.JobTimeSlots
-                .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
-                .Select(js => js.Slot_ID.Value)
-                .ToList();
-
-            var conflictSlots = new HashSet<int>(slotIds);
-            if (slotIds.Any())
+            using (var tx = _db.Database.BeginTransaction())
             {
-                int minSlot = slotIds.Min();
-                if (minSlot > 1) conflictSlots.Add(minSlot - 1);
+                try
+                {
+                    var helper = new BookingConsistencyHelper(_db);
+
+                    // Acquire sitter lock after loading bid to know sitterId
+                    var bid = _db.Bids.FirstOrDefault(b => b.Bid_ID == bidId && !b.IsDeleted);
+                    if (bid == null)
+                        throw new KeyNotFoundException("Bid not found.");
+                    if (!bid.Sitter_ID.HasValue)
+                        throw new InvalidOperationException("Bid has no sitter.");
+
+                    int sitterId = bid.Sitter_ID.Value;
+                    int lockResult = helper.AcquireSitterBookingLock(sitterId);
+                    if (lockResult < 0)
+                        throw new InvalidOperationException("Could not acquire sitter booking lock.");
+
+                    // Reload bid and job after lock
+                    bid = _db.Bids.FirstOrDefault(b => b.Bid_ID == bidId && !b.IsDeleted);
+                    if (bid == null)
+                        throw new KeyNotFoundException("Bid not found.");
+                    if (!bid.Sitter_ID.HasValue)
+                        throw new InvalidOperationException("Bid has no sitter.");
+                    sitterId = bid.Sitter_ID.Value;
+
+                    var job = _db.Jobs.FirstOrDefault(j => j.Job_ID == bid.Job_ID && !j.IsDeleted);
+                    if (job == null)
+                        throw new KeyNotFoundException("Associated job not found.");
+
+                    if (job.Parent_ID != currentUserId)
+                        throw new UnauthorizedAccessException("Access denied: you may only accept bids for your own jobs.");
+
+                    if (bid.BidStatus != BidStatus.Pending.ToDisplayString())
+                        throw new InvalidOperationException($"Cannot accept bid with status '{bid.BidStatus}'.");
+
+                    if (job.Status != JobStatus.Open.ToDisplayString())
+                        throw new InvalidOperationException("Job is no longer open.");
+
+                    // Reload slots and validate conflicts AFTER lock
+                    var slotIds = _db.JobTimeSlots
+                        .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
+                        .Select(js => js.Slot_ID.Value)
+                        .ToList();
+
+                    helper.ValidateJobAvailability(sitterId, job.JobDate, slotIds, job.City);
+
+                    // Check series-wide conflicts
+                    if (job.JobSeries_ID.HasValue)
+                    {
+                        var clashDate = helper.FindSeriesConflictDate(sitterId, job.JobSeries_ID.Value, job.Job_ID);
+                        if (clashDate != null)
+                            throw new InvalidOperationException("This sitter has a conflicting booking on " + clashDate + ".");
+                    }
+
+                    bid.BidStatus = BidStatus.Accepted.ToDisplayString();
+                    job.AssignedSitter_ID = sitterId;
+                    job.Status = JobStatus.Assigned.ToDisplayString();
+                    if (bid.ProposedPrice.HasValue && bid.ProposedPrice.Value > 0)
+                    {
+                        job.Payment = bid.ProposedPrice.Value;
+                    }
+
+                    var otherBids = _db.Bids
+                        .Where(b => b.Job_ID == job.Job_ID && b.Bid_ID != bid.Bid_ID && !b.IsDeleted && b.BidStatus == BidStatus.Pending.ToDisplayString())
+                        .ToList();
+
+                    foreach (var other in otherBids)
+                    {
+                        other.BidStatus = BidStatus.Rejected.ToDisplayString();
+                    }
+
+                    _db.SaveChanges();
+                    tx.Commit();
+
+                    return new BidOperationResult
+                    {
+                        Success = true,
+                        Message = "Bid accepted and sitter assigned to job.",
+                        BidId = bid.Bid_ID,
+                        JobId = job.Job_ID,
+                        SitterId = sitterId
+                    };
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
+                }
             }
-
-            string assignedStatus   = JobStatus.Assigned.ToDisplayString();
-            string inProgressStatus = JobStatus.InProgress.ToDisplayString();
-
-            bool conflict = _db.Jobs.Any(j =>
-                !j.IsDeleted &&
-                j.Job_ID != job.Job_ID &&
-                j.AssignedSitter_ID == bid.Sitter_ID &&
-                (j.Status == assignedStatus || j.Status == inProgressStatus) &&
-                DbFunctions.TruncateTime(j.JobDate) == DbFunctions.TruncateTime(job.JobDate) &&
-                _db.JobTimeSlots.Any(js =>
-                    js.Job_ID == j.Job_ID &&
-                    js.Slot_ID.HasValue &&
-                    conflictSlots.Contains(js.Slot_ID.Value))
-            );
-
-            if (conflict)
-                throw new InvalidOperationException(
-                    "This sitter already has another booking that overlaps this time. " +
-                    "Cannot accept this bid.");
-
-            bid.BidStatus = BidStatus.Accepted.ToDisplayString();
-            job.AssignedSitter_ID = bid.Sitter_ID;
-            job.Status = JobStatus.Assigned.ToDisplayString();
-            if (bid.ProposedPrice.HasValue && bid.ProposedPrice.Value > 0)
-            {
-                job.Payment = bid.ProposedPrice.Value;
-            }
-
-            var otherBids = _db.Bids
-                .Where(b => b.Job_ID == job.Job_ID && b.Bid_ID != bid.Bid_ID && !b.IsDeleted && b.BidStatus == BidStatus.Pending.ToDisplayString())
-                .ToList();
-
-            foreach (var other in otherBids)
-            {
-                other.BidStatus = BidStatus.Rejected.ToDisplayString();
-            }
-
-            _db.SaveChanges();
-
-            return new BidOperationResult
-            {
-                Success = true,
-                Message = "Bid accepted and sitter assigned to job.",
-                BidId = bid.Bid_ID,
-                JobId = job.Job_ID,
-                SitterId = bid.Sitter_ID
-            };
         }
 
         public BidOperationResult RejectBid(int bidId, int currentUserId)

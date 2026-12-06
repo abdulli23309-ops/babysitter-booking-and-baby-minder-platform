@@ -1,3 +1,5 @@
+using System;
+
 namespace WebApplication2.DTOs
 {
     /// <summary>
@@ -42,5 +44,16 @@ namespace WebApplication2.DTOs
         /// only; it never affects authorization.
         /// </summary>
         public string DeviceName { get; set; }
+    }
+
+    /// <summary>
+    /// Result of an atomic fallback playback claim attempt.
+    /// </summary>
+    public class FallbackClaimResult
+    {
+        public bool Success { get; set; }
+        public int? ClaimId { get; set; }
+        public DateTime? LeaseExpiresAtUtc { get; set; }
+        public string RejectReason { get; set; }
     }
 }

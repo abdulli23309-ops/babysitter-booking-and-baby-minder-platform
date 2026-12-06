@@ -55,7 +55,8 @@ scratch/
 # ── Test artifacts ────────────────────────────────
 coverage/
 .nyc_output/
-tests/
+tests/*
+!tests/RecurringAvailabilityTests/
 
 # ── Code-only repository ───────────────────────────
 # Documentation, test harnesses and local tooling stay on your disk but

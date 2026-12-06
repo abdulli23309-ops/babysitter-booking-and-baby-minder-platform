@@ -298,26 +298,37 @@ namespace WebApplication2.Services.Implementations
                 if (!inviterAlive)
                     throw new InvalidOperationException("The account that sent this invitation is no longer active.");
 
-                bool alreadyGuardian = _db.Database.SqlQuery<int>(
-                    "SELECT COUNT(*) FROM ChildGuardian WHERE Child_ID = @p0 AND Parent_ID = @p1 AND IsDeleted = 0",
-                    childId, currentUserId).Single() > 0;
-                if (alreadyGuardian)
-                    throw new InvalidOperationException("You are already a guardian of this child.");
+                // Check for ANY existing ChildGuardian row (including soft-deleted)
+                var existingCg = _db.Database.SqlQuery<ChildGuardianRow>(
+                    "SELECT ChildGuardian_ID, IsDeleted, CanApprovePause FROM ChildGuardian " +
+                    "WHERE Child_ID = @p0 AND Parent_ID = @p1",
+                    childId, currentUserId).FirstOrDefault();
 
                 // CanApprovePause is assigned SERVER-SIDE from the relation the
-                // invitation carries. The client never sets this capability, and
-                // an unknown relation gets 0 (cannot approve). Self-approval is
-                // separately impossible (Approver != Requester is re-checked on
-                // every approval), so even a capable lone guardian cannot approve
-                // their own request.
+                // invitation carries. The client never sets this capability.
                 bool canApprove = PauseCapableRelations.Any(
                     r => string.Equals(r, row.Relation, StringComparison.OrdinalIgnoreCase));
 
-                _db.Database.ExecuteSqlCommand(
-                    "INSERT INTO ChildGuardian (Child_ID, Parent_ID, Relation, IsPrimary, CanApprovePause, CreatedAt, IsDeleted) " +
-                    "VALUES (@p0, @p1, @p2, 0, @p3, @p4, 0)",
-                    childId, currentUserId, (object)row.Relation ?? (object)DBNull.Value,
-                    canApprove, nowUtc);
+                if (existingCg != null && existingCg.IsDeleted)
+                {
+                    // Restore soft-deleted row, preserve existing CanApprovePause per owner decision
+                    _db.Database.ExecuteSqlCommand(
+                        "UPDATE ChildGuardian SET IsDeleted = 0, Relation = @p0, IsPrimary = 0 WHERE ChildGuardian_ID = @p1",
+                        (object)row.Relation ?? (object)DBNull.Value, existingCg.ChildGuardian_ID);
+                }
+                else if (existingCg != null && !existingCg.IsDeleted)
+                {
+                    throw new InvalidOperationException("You are already a guardian of this child.");
+                }
+                else
+                {
+                    // Insert brand new row; CanApprovePause defaults to false (0) per owner decision
+                    _db.Database.ExecuteSqlCommand(
+                        "INSERT INTO ChildGuardian (Child_ID, Parent_ID, Relation, IsPrimary, CanApprovePause, CreatedAt, IsDeleted) " +
+                        "VALUES (@p0, @p1, @p2, 0, 0, @p3, 0)",
+                        childId, currentUserId, (object)row.Relation ?? (object)DBNull.Value,
+                        nowUtc);
+                }
 
                 int updated = _db.Database.ExecuteSqlCommand(
                     "UPDATE GuardianInvitation SET Status = 'Accepted', DecidedAtUtc = @p0, DecidedByParent_ID = @p1 " +
@@ -325,6 +336,20 @@ namespace WebApplication2.Services.Implementations
                     nowUtc, currentUserId, invitationId);
                 if (updated == 0)
                     throw new InvalidOperationException("This invitation is no longer pending.");
+
+                // F-04: If there is a pending FamilyMember row for this guardian in the child's family, activate it to Approved
+                int childFamilyId = _db.Database.SqlQuery<int>(
+                    "SELECT TOP 1 fa.Family_ID FROM Child c " +
+                    "INNER JOIN FamilyAccount fa ON fa.PrimaryParent_ID = c.Parent_ID AND fa.IsDeleted = 0 " +
+                    "WHERE c.Child_ID = @p0", childId).FirstOrDefault();
+
+                if (childFamilyId > 0)
+                {
+                    _db.Database.ExecuteSqlCommand(
+                        "UPDATE FamilyMember SET Status = 'Approved', DecidedAtUtc = @p0, DecidedByParent_ID = @p1 " +
+                        "WHERE Family_ID = @p2 AND Parent_ID = @p1 AND Status = 'Pending' AND IsDeleted = 0",
+                        nowUtc, currentUserId, childFamilyId);
+                }
 
                 if (tx != null) tx.Commit();
 
@@ -401,6 +426,24 @@ namespace WebApplication2.Services.Implementations
                 newStatus, nowUtc, currentUserId, invitationId);
             if (updated == 0)
                 throw new InvalidOperationException("This invitation is no longer pending.");
+
+            // F-04: If rejected or cancelled, remove pending FamilyMember reservation
+            if (string.Equals(newStatus, InvitationRejected, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(newStatus, InvitationCancelled, StringComparison.OrdinalIgnoreCase))
+            {
+                int childFamilyId = _db.Database.SqlQuery<int>(
+                    "SELECT TOP 1 fa.Family_ID FROM Child c " +
+                    "INNER JOIN FamilyAccount fa ON fa.PrimaryParent_ID = c.Parent_ID AND fa.IsDeleted = 0 " +
+                    "WHERE c.Child_ID = @p0", row.Child_ID).FirstOrDefault();
+
+                if (childFamilyId > 0)
+                {
+                    _db.Database.ExecuteSqlCommand(
+                        "UPDATE FamilyMember SET Status = @p0, DecidedAtUtc = @p1, DecidedByParent_ID = @p2, IsDeleted = 1 " +
+                        "WHERE Family_ID = @p3 AND Parent_ID = @p4 AND Status = 'Pending' AND IsDeleted = 0",
+                        newStatus, nowUtc, currentUserId, childFamilyId, row.InvitedParent_ID);
+                }
+            }
 
             WriteAudit(row.Child_ID, auditEvent, currentUserId, currentRole,
                 "{\"invitationId\":" + invitationId + ",\"childId\":" + row.Child_ID + "}");
@@ -968,10 +1011,39 @@ namespace WebApplication2.Services.Implementations
 
         private void MarkInvitationExpired(int invitationId, DateTime nowUtc)
         {
+            var inv = _db.Database.SqlQuery<InvitationRow>(
+                "SELECT GuardianInvitation_ID, Child_ID, InvitedByParent_ID, InvitedParent_ID, IdentifierType, " +
+                "       Status, CreatedAtUtc, ExpiresAtUtc, DecidedAtUtc, Relation " +
+                "FROM GuardianInvitation WHERE GuardianInvitation_ID = @p0",
+                invitationId).FirstOrDefault();
+
             _db.Database.ExecuteSqlCommand(
                 "UPDATE GuardianInvitation SET Status = 'Expired', DecidedAtUtc = @p0 " +
                 "WHERE GuardianInvitation_ID = @p1 AND Status = 'Pending' AND IsDeleted = 0",
                 nowUtc, invitationId);
+
+            if (inv != null && inv.InvitedParent_ID > 0)
+            {
+                int? ownerParentId = _db.Database.SqlQuery<int?>(
+                    "SELECT Parent_ID FROM Child WHERE Child_ID = @p0",
+                    inv.Child_ID).FirstOrDefault();
+
+                if (ownerParentId.HasValue && ownerParentId.Value > 0)
+                {
+                    int familyId = _db.Database.SqlQuery<int>(
+                        "SELECT Family_ID FROM FamilyAccount WHERE PrimaryParent_ID = @p0 AND IsDeleted = 0",
+                        ownerParentId.Value).FirstOrDefault();
+
+                    if (familyId > 0)
+                    {
+                        // F-04: Retire pending FamilyMember reservation when invitation expires
+                        _db.Database.ExecuteSqlCommand(
+                            "UPDATE FamilyMember SET Status = 'Expired', DecidedAtUtc = @p0, IsDeleted = 1 " +
+                            "WHERE Family_ID = @p1 AND Parent_ID = @p2 AND Status = 'Pending' AND IsDeleted = 0",
+                            nowUtc, familyId, inv.InvitedParent_ID);
+                    }
+                }
+            }
         }
 
         private InvitationRow ReadInvitationRowForCaller(int invitationId)
@@ -1252,5 +1324,14 @@ namespace WebApplication2.Services.Implementations
             public bool IsPrimary { get; set; }
             public bool CanApprovePause { get; set; }
         }
+
+        private class ChildGuardianRow
+        {
+            public int ChildGuardian_ID { get; set; }
+            public bool IsDeleted { get; set; }
+            public bool CanApprovePause { get; set; }
+        }
     }
 }
+
+

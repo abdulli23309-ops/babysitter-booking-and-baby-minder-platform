@@ -335,6 +335,8 @@ export default function BookingStatus() {
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [selectedPendingJobIds, setSelectedPendingJobIds] = useState({});
+  const [cancellingSelected, setCancellingSelected] = useState(false);
   const [startError, setStartError] = useState('');
   const [jobReviews, setJobReviews] = useState([]);
   // Phase A: bumping this refetches the job after a Hire so the badge,
@@ -349,35 +351,26 @@ export default function BookingStatus() {
         setLoading(true);
         const data = await apiGet(`/parent/job/${activeJobId}`);
         if (!ignore) {
-          if (isSeriesHistory && data?.JobSeries_ID && siblings.length === 0) {
-             // Phase 8D: read the whole series from the shared endpoint so this
-             // screen and the sitter's CompletedJobDetails paginate over an
-             // identical sibling list. Previously the parent pulled every one of
-             // their own jobs and filtered client-side, which is more data and
-             // could drift from the sitter's view.
+          if (data?.JobSeries_ID && seriesDays.length === 0) {
              const allSeriesJobs = await API.getSeriesJobs(data.JobSeries_ID);
              const list = Array.isArray(allSeriesJobs) ? allSeriesJobs : [];
-             // Phase 8c Feature 3: keep the full series for the rollup + the
-             // terminal check; `siblings` stays terminal-only for pagination.
              setSeriesDays(list);
-             const s = list
-               .filter(j => {
-                 const st = String(j.Status || '').toLowerCase();
-                 return st === 'completed' || st === 'cancelled' || st === 'canceled';
-               })
-               .sort((a,b) => new Date(a.JobDate || 0) - new Date(b.JobDate || 0));
-             setSiblings(s);
-             // Phase 8E: fire the jump only while the URL still shows the ORIGINAL
-             // anchor. Comparing against anchorJobIdRef (not routeJobId) keeps
-             // this one-shot: once the user pages to another day the URL no
-             // longer matches the anchor, so we stop redirecting them.
-             if (s.length > 0 && String(routeJobId) === String(anchorJobIdRef.current)) {
-                const latest = s[s.length - 1];
-                const latestId = Number(latest.Job_ID ?? latest.jobId);
-                if (Number.isFinite(latestId) && latestId !== activeJobId) {
-                   navigate(`/booking-status/${latestId}?series=history`);
-                   return; // the new route drives a fresh fetch
-                }
+             if (isSeriesHistory && siblings.length === 0) {
+               const s = list
+                 .filter(j => {
+                   const st = String(j.Status || '').toLowerCase();
+                   return st === 'completed' || st === 'cancelled' || st === 'canceled';
+                 })
+                 .sort((a,b) => new Date(a.JobDate || 0) - new Date(b.JobDate || 0));
+               setSiblings(s);
+               if (s.length > 0 && String(routeJobId) === String(anchorJobIdRef.current)) {
+                  const latest = s[s.length - 1];
+                  const latestId = Number(latest.Job_ID ?? latest.jobId);
+                  if (Number.isFinite(latestId) && latestId !== activeJobId) {
+                     navigate(`/booking-status/${latestId}?series=history`);
+                     return; // the new route drives a fresh fetch
+                  }
+               }
              }
           }
           setJob(data);
@@ -644,6 +637,94 @@ export default function BookingStatus() {
         </div>
 
         <SeriesContractOverview job={job} siblings={siblings} />
+        {(() => {
+          const openSiblings = (seriesDays || []).filter(
+            (s) => String(s.Status ?? s.status ?? '').trim().toLowerCase() === 'open'
+          );
+          if (openSiblings.length === 0) return null;
+          const chosenIds = openSiblings
+            .map((s) => s.Job_ID ?? s.jobId)
+            .filter((id) => selectedPendingJobIds[id]);
+          const handleCancelSelectedPending = async () => {
+            if (chosenIds.length === 0 || cancellingSelected) return;
+            const dateList = openSiblings
+              .filter((s) => chosenIds.includes(s.Job_ID ?? s.jobId))
+              .map((s) => (s.JobDate ? new Date(s.JobDate).toLocaleDateString() : `#${s.Job_ID ?? s.jobId}`))
+              .join(', ');
+            if (!window.confirm(`Cancel ${chosenIds.length} selected pending date(s)?\n${dateList}\n\nOther dates in this series will remain unchanged.`)) {
+              return;
+            }
+            setCancellingSelected(true);
+            try {
+              const res = await API.cancelSelectedJobs(chosenIds, 'Cancelled selected pending dates by parent');
+              toast.success(res?.message || `Cancelled ${chosenIds.length} selected pending date(s).`);
+              setSelectedPendingJobIds({});
+              const seriesId = job?.JobSeries_ID ?? job?.jobSeriesId;
+              if (seriesId) {
+                const updatedSiblings = await API.getSeriesJobs(seriesId);
+                if (Array.isArray(updatedSiblings)) {
+                  setSeriesDays(updatedSiblings);
+                  setSiblings(
+                    updatedSiblings
+                      .filter((d) => {
+                        const st = String(d.Status || d.status || '').trim().toLowerCase();
+                        return st === 'completed' || st === 'cancelled' || st === 'canceled';
+                      })
+                      .sort((a, b) => new Date(a.JobDate || 0) - new Date(b.JobDate || 0))
+                  );
+                }
+              }
+            } catch (err) {
+              toast.error(err?.message || 'Could not cancel selected pending dates.');
+            } finally {
+              setCancellingSelected(false);
+            }
+          };
+          return (
+            <div style={{ margin: '12px 0', padding: 12, borderRadius: 12, background: 'var(--color-surface)', border: '1px solid var(--color-border)' }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--color-text-strong)', marginBottom: 6 }}>
+                Manage Pending Dates ({openSiblings.length} open)
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--color-text-muted)', marginBottom: 8 }}>
+                Select specific pending dates to cancel if you want to book another sitter for those dates. Accepted or confirmed bookings cannot be cancelled here.
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
+                {openSiblings.map((s) => {
+                  const sid = s.Job_ID ?? s.jobId;
+                  const checked = !!selectedPendingJobIds[sid];
+                  const label = s.JobDate ? new Date(s.JobDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : `Day ${s.SeriesOccurrenceIndex || sid}`;
+                  return (
+                    <label key={sid} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '4px 10px', borderRadius: 999, border: '1px solid var(--color-border)', fontSize: 12, cursor: 'pointer', background: checked ? 'rgba(220, 38, 38, 0.08)' : 'var(--color-surface-sunken)' }}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => setSelectedPendingJobIds((prev) => ({ ...prev, [sid]: !checked }))}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={chosenIds.length === 0 || cancellingSelected}
+                onClick={handleCancelSelectedPending}
+                style={{
+                  padding: '6px 14px',
+                  borderRadius: 999,
+                  border: '1px solid rgba(220, 38, 38, 0.4)',
+                  background: chosenIds.length > 0 ? '#dc2626' : 'transparent',
+                  color: chosenIds.length > 0 ? '#fff' : 'var(--color-text-muted)',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: chosenIds.length > 0 && !cancellingSelected ? 'pointer' : 'not-allowed',
+                }}
+              >
+                {cancellingSelected ? 'Cancelling…' : `Cancel Selected Pending (${chosenIds.length})`}
+              </button>
+            </div>
+          );
+        })()}
         {isSeriesHistory && siblings.length > 0 && (
           <SeriesPaginationBar
             currentIndex={siblings.findIndex(

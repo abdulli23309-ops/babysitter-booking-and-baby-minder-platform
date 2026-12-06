@@ -41,8 +41,28 @@ namespace WebApplication2.Controllers
             var current = ClaimsPrincipalHelper.GetUserId();
             if (current <= 0) return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
             var result = _svc.Accept(id, current);
-            if (!result.Success) return BadRequest(result.Message);
-            return Ok(new { message = result.Message });
+            if (!result.Success)
+            {
+                if (result.IsConflict) return Content(HttpStatusCode.Conflict, new { message = result.Message });
+                return BadRequest(result.Message);
+            }
+            return Ok(new { message = result.Message, rejectedCompetingCount = result.RejectedCompetingCount });
+        }
+
+        [HttpPost, Route("accept-selected")]
+        public IHttpActionResult AcceptSelected([FromBody] WebApplication2.DTOs.AcceptSelectedInvitationsDto dto)
+        {
+            if (dto == null || dto.InvitationIds == null || dto.InvitationIds.Count == 0)
+                return BadRequest("Select at least one occurrence to accept.");
+            var current = ClaimsPrincipalHelper.GetUserId();
+            if (current <= 0) return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+            var result = _svc.AcceptSelected(dto.InvitationIds, current);
+            if (!result.Success)
+            {
+                if (result.IsConflict) return Content(HttpStatusCode.Conflict, new { message = result.Message });
+                return BadRequest(result.Message);
+            }
+            return Ok(new { message = result.Message, rejectedCompetingCount = result.RejectedCompetingCount });
         }
 
         [HttpPost, Route("{id}/decline")]
@@ -52,8 +72,12 @@ namespace WebApplication2.Controllers
             var current = ClaimsPrincipalHelper.GetUserId();
             if (current <= 0) return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
             var result = _svc.Decline(id, current);
-            if (!result.Success) return BadRequest(result.Message);
-            return Ok(new { message = result.Message });
+            if (!result.Success)
+            {
+                if (result.IsConflict) return Content(HttpStatusCode.Conflict, new { message = result.Message });
+                return BadRequest(result.Message);
+            }
+            return Ok(new { message = result.Message, rejectedCompetingCount = result.RejectedCompetingCount });
         }
 
         [HttpPost, Route("decline-by-job/{jobId}")]
@@ -63,8 +87,12 @@ namespace WebApplication2.Controllers
             var current = ClaimsPrincipalHelper.GetUserId();
             if (current <= 0) return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
             var result = _svc.DeclineByJob(jobId, current);
-            if (!result.Success) return BadRequest(result.Message);
-            return Ok(new { message = result.Message });
+            if (!result.Success)
+            {
+                if (result.IsConflict) return Content(HttpStatusCode.Conflict, new { message = result.Message });
+                return BadRequest(result.Message);
+            }
+            return Ok(new { message = result.Message, rejectedCompetingCount = result.RejectedCompetingCount });
         }
     }
 }

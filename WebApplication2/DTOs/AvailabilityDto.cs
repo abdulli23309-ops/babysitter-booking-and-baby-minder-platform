@@ -100,6 +100,18 @@ namespace WebApplication2.DTOs
         public DateTime? SitterLockedUntil { get; set; }
     }
 
+    /// <summary>
+    /// Result of ClearAllAvailability, distinguishing concrete rows deleted
+    /// from preserved (locked) rows and recurring rules deleted.
+    /// </summary>
+    public class ClearAllResult
+    {
+        public int ConcreteDeleted { get; set; }
+        public int ConcretePreserved { get; set; }
+        public int RecurringDeleted { get; set; }
+        public int TotalDeleted { get; set; }
+    }
+
     public class MatchingSitterResultDto
     {
         public int Sitter_ID { get; set; }

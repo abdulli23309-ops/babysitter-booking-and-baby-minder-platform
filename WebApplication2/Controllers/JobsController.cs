@@ -367,6 +367,35 @@ namespace WebApplication2.Controllers
             catch (ArgumentException ex)
                 { return BadRequest(ex.Message); }
         }
+
+        // POST /api/jobs/cancel-selected
+        [HttpPost]
+        [Route("cancel-selected")]
+        public IHttpActionResult CancelSelected([FromBody] CancelSelectedJobsDto dto)
+        {
+            if (dto == null || dto.JobIds == null || dto.JobIds.Count == 0)
+                return BadRequest("Select at least one pending request to cancel.");
+
+            var role = ClaimsPrincipalHelper.GetRole();
+            if (!string.Equals(role, "Parent", StringComparison.OrdinalIgnoreCase))
+                return Content(HttpStatusCode.Forbidden, "Only parents can cancel pending requests.");
+
+            var userId = ClaimsPrincipalHelper.GetUserId();
+            if (userId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                var result = _jobService.CancelSelectedPendingJobs(dto, userId);
+                return Ok(new { message = result.Message, cancelledCount = result.CancelledCount });
+            }
+            catch (UnauthorizedAccessException ex)
+                { return Content(HttpStatusCode.Forbidden, ex.Message); }
+            catch (InvalidOperationException ex)
+                { return BadRequest(ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
     }
 
 }

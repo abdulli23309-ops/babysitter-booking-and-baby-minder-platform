@@ -4,6 +4,7 @@ import ScrollProgressBar from './ScrollProgressBar';
 import StickyHeader from './StickyHeader';
 import FloatingContactButton from './FloatingContactButton';
 import CookieBanner from './CookieBanner';
+import BabyAlertPopup from '../monitoring/BabyAlertPopup';
 import styles from './app-layout.module.css';
 
 /**
@@ -38,6 +39,7 @@ export default function AppLayout({ children }) {
       <MobileMenu open={menuOpen} onClose={closeMenu} />
       <FloatingContactButton />
       <CookieBanner />
+      <BabyAlertPopup />
 
       <main id="main-content" tabIndex={-1} className={styles.content}>
         {children}

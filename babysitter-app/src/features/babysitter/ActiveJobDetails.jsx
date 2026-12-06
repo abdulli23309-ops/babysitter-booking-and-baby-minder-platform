@@ -1055,7 +1055,12 @@ export default function ActiveJobDetails() {
         {/* ── Phase 10.0 — ASSIGNED TASKS (read-only) ─
             The same server-authoritative allocation the parent sees: one
             Job.AssignedTasks, read by both roles. No checkboxes, no editing. */}
-        <AssignedTasksCard assignedTasks={job.AssignedTasks ?? job.assignedTasks} />
+        <AssignedTasksCard
+          taskAllocationVersion={job.TaskAllocationVersion ?? job.taskAllocationVersion}
+          children={job.Children ?? job.children}
+          childTasks={job.ChildTasks ?? job.childTasks}
+          assignedTasks={job.AssignedTasks ?? job.assignedTasks}
+        />
       </main>
 
       <BabysitterBottomNav />

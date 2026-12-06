@@ -92,7 +92,7 @@ namespace WebApplication2.Controllers
                     string fileName;
                     if (useDefault || httpRequest.Files.Count == 0)
                     {
-                        fileName = "Sitters/default_sitter.jpg"; 
+                        fileName = "default_sitter.jpg"; 
                     }
                     else
                     {

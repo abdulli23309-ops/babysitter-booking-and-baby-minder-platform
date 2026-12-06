@@ -284,6 +284,7 @@ export default function MonitoringMediaPanel({
      ====================================================================== */
   const [timedOutScopeKey, setTimedOutScopeKey] = useState(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const MAX_AUTO_RETRIES = 2;
 
   /* Transport verdict, derived ONLY from SFU evidence. `null` means "the SFU has
      not told us anything yet", which is NOT the same as "disconnected". */
@@ -354,14 +355,23 @@ export default function MonitoringMediaPanel({
     // Only arm the timer while we have heard nothing at all from the surface.
     if (frameLoaded) return undefined;
     const timer = setTimeout(() => {
-      setTimedOutScopeKey(scopeKey);
-      console.warn(
-        `[monitoring-media] the media surface did not load within ${FRAME_LOAD_TIMEOUT_MS}ms. ` +
-        'Showing the waiting state. This concerns the SFU surface only.',
-      );
+      if (retryNonceRef.current < MAX_AUTO_RETRIES) {
+        const nextAttempt = retryNonceRef.current + 1;
+        console.warn(
+          `[monitoring-media] SFU surface load timed out after ${FRAME_LOAD_TIMEOUT_MS}ms; auto-retrying (${nextAttempt}/${MAX_AUTO_RETRIES}).`,
+        );
+        setTimedOutScopeKey(null);
+        setRetryNonce(nextAttempt);
+      } else {
+        setTimedOutScopeKey(scopeKey);
+        console.warn(
+          `[monitoring-media] the media surface did not load within ${FRAME_LOAD_TIMEOUT_MS}ms after ${MAX_AUTO_RETRIES} retries. ` +
+          'Showing the waiting state. This concerns the SFU surface only.',
+        );
+      }
     }, FRAME_LOAD_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [frameSrc, scopeKey, frameLoaded]);
+  }, [frameSrc, scopeKey, frameLoaded, retryNonce]);
 
   /* One-shot retry: remounts the iframe so a genuinely hung surface gets a fresh
      attempt instead of being abandoned for the rest of the session. */
@@ -475,7 +485,10 @@ export default function MonitoringMediaPanel({
 
         setMediaState({ audio: Boolean(data.audio), video: Boolean(data.video) });
         setBridgeReady(true);
-        noteTransport('connected');
+        const hasStreamingMedia = canPublish
+          ? Boolean(data.localVideoReady || data.video)
+          : Boolean(data.remoteVideoReady || (typeof data.videoElements === 'number' && data.videoElements > 0));
+        noteTransport(hasStreamingMedia ? 'connected' : 'connecting', hasStreamingMedia ? 'media_ready' : 'awaiting_media');
         return;
       }
 
@@ -509,7 +522,7 @@ export default function MonitoringMediaPanel({
     /* `noteAlive` and `noteTransport` are both referentially stable useCallbacks
        with no dependencies, so listing them here is free and keeps the effect
        honest about what it actually reads. */
-  }, [frameSrc, frameOrigin, noteAlive, noteTransport]);
+  }, [frameSrc, frameOrigin, canPublish, noteAlive, noteTransport]);
 
   const sendCommand = (action) => {
     const target = frameRef.current?.contentWindow;
@@ -560,7 +573,7 @@ export default function MonitoringMediaPanel({
   /* True when the surface is genuinely, currently usable. This is what the pill
      reports as "Live" - and note it can be true while the REST API is entirely
      unreachable, which is precisely the scenario that used to break. */
-  const feedIsLive = frameLoaded && transportValue !== 'failed';
+  const feedIsLive = frameLoaded && transportValue === 'connected';
   // --- REAL live state: the server issued an authorised media session -------
   if (status === 'ready' && media) {
   /* Presentations, chosen by `variant`:
@@ -602,9 +615,15 @@ export default function MonitoringMediaPanel({
         : 'Preparing live video')
       : transportValue === 'failed'
         ? 'Reconnecting'
-        : feedIsLive
-          ? 'Monitoring active'
-          : 'Opening monitoring room';
+        : frameErrored || timedOut
+          ? 'Connection failed'
+          : feedIsLive
+            ? 'Connected and streaming'
+            : frameLoaded && transportValue === 'connecting'
+              ? 'Connecting media'
+              : frameLoaded
+                ? 'Joining room'
+                : 'Connecting to monitoring server';
     /* PHASE 9.2 - the pill is LIVE whenever the surface is actually usable.
        It reads `feedIsLive` rather than re-deriving the condition, so the
        pill cannot drift out of step with the status the rest of the panel
@@ -651,12 +670,19 @@ export default function MonitoringMediaPanel({
         * stuck "Reconnecting" pill: before it, the timeout wrote a
         * permanent `error:<scopeKey>` that nothing could overwrite, so a
         * single slow load condemned the entire sitting. */
-              onLoad={() => { noteAlive(); setLoadedScopeKey(scopeKey); }}
+              onLoad={() => {
+                console.info('[monitoring-media] SFU frame loaded', { scopeKey, canPublish });
+                noteAlive();
+                setLoadedScopeKey(scopeKey);
+              }}
               /* PHASE 9.1 - a cross-origin surface that dies leaves the browser's
                  own broken-document glyph showing, which is indistinguishable
                  from a real fault. `onError` lets us paint the premium fallback
                  instead; the load timeout below still covers a silent hang. */
-              onError={() => setLoadedScopeKey(`error:${scopeKey}`)}
+              onError={() => {
+                console.warn('[monitoring-media] SFU frame failed to load', { scopeKey, canPublish });
+                setLoadedScopeKey(`error:${scopeKey}`);
+              }}
             />
           ) : (
             /* Server said Configured but gave us no address/room. Say so rather

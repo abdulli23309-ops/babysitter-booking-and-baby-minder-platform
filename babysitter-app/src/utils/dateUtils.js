@@ -104,9 +104,8 @@ export function countSelectedWeekdays(startISO, endISO, dayKeys) {
  * Phase C — limits mirrored from the backend so the browser rejects the SAME
  * requests the server would reject, with the SAME message.
  *
- *   MAX_SERIES_SPAN_DAYS     mirrors JobService's kill-switch: while
- *                            EnableLongSeriesBookings=false, a span
- *                            (EndDate - StartDate) > 365 days is rejected
+ *   MAX_SERIES_SPAN_DAYS     mirrors JobService's 1,000-day span policy:
+ *                            (EndDate - StartDate) > 1,000 days is rejected
  *                            explicitly (never truncated).
  *   MAX_SERIES_OCCURRENCES   mirrors Web.config MaxSeriesOccurrences (6000),
  *                            which JobService enforces BEFORE the span gate.
@@ -116,7 +115,7 @@ export function countSelectedWeekdays(startISO, endISO, dayKeys) {
  * The validation ORDER below matches JobService: zero matches → occurrence
  * cap → span gate, so the client message equals the server's actual rejection.
  */
-export const MAX_SERIES_SPAN_DAYS = 365;
+export const MAX_SERIES_SPAN_DAYS = 1825;
 export const MAX_SERIES_OCCURRENCES = 6000;
 export const DEFAULT_SERIES_WINDOW_DAYS = 29;
 
@@ -128,7 +127,6 @@ export const DEFAULT_SERIES_WINDOW_DAYS = 29;
  * tests against non-production configuration.
  */
 export function validateSeriesRange(startISO, endISO, dayKeys, options = {}) {
-  const maxSpanDays = options.maxSpanDays ?? MAX_SERIES_SPAN_DAYS;
   const maxOccurrences = options.maxOccurrences ?? MAX_SERIES_OCCURRENCES;
 
   if (!startISO || !endISO) {
@@ -159,10 +157,11 @@ export function validateSeriesRange(startISO, endISO, dayKeys, options = {}) {
       occurrenceCount,
     };
   }
-  if (spanDays > maxSpanDays) {
+
+  if (spanDays >= MAX_SERIES_SPAN_DAYS) {
     return {
       ok: false,
-      error: 'Long recurring bookings are not yet enabled. The maximum enabled series span is 365 days.',
+      error: `Series span cannot exceed ${MAX_SERIES_SPAN_DAYS} calendar days (5 years). Requested span is ${spanDays} days. Shorten the end date or book a single day instead.`,
       spanDays,
       occurrenceCount,
     };

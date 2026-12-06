@@ -5,7 +5,8 @@ import CryDetector from '../cry/CryDetector';
 import DeviceFeedingPoc from './DeviceFeedingPoc';
 import DeviceFeedingTelemetry from '../../components/monitoring/DeviceFeedingTelemetry';
 import useDeviceFeeding from '../../hooks/useDeviceFeeding';
-import { deviceHeartbeat, deviceMedia, deviceStore, stopIndependentSession } from '../../services/independentMonitoringApi';
+import useDeviceFallback from '../../hooks/useDeviceFallback';
+import { deviceHeartbeat, deviceMedia, deviceSession, deviceStore, stopIndependentSession } from '../../services/independentMonitoringApi';
 import styles from './monitor-camera-screen.module.css';
 
 const getErrorMessage = (error, fallback) =>
@@ -42,6 +43,7 @@ export default function MonitorCameraScreen() {
   const [credential, setCredential] = useState(() => deviceStore.getCredential() || '');
   const [media, setMedia] = useState(null);
   const [deviceStatus, setDeviceStatus] = useState(null);
+  const [lastResolution, setLastResolution] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [transport, setTransport] = useState(null);
@@ -69,6 +71,19 @@ export default function MonitorCameraScreen() {
    * hook order never changes, and it never touches MiroTalk: the recorder
    * performs its own independent getUserMedia exactly as Phase 2 proved. */
   const feeding = useDeviceFeeding({ credential });
+
+  /* PHASE 5 - NURSERY FALLBACK PLAYBACK.
+   * Drives the Stage 5 unacknowledged fallback playback on Phone 2 when parents
+   * and guardians do not respond. Plays the soothing audio/video message
+   * personalized with the child's name. */
+  const {
+    fallbackState,
+    mediaElementRef,
+    playFallbackManually,
+    dismissFallback,
+    handleEnded: handleFallbackEnded,
+    handleError: handleFallbackError,
+  } = useDeviceFallback({ credential });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -137,17 +152,71 @@ export default function MonitorCameraScreen() {
     };
   }, [credential, refreshMedia]);
 
+  // Poll deviceSession for parent acknowledgement/resolution identity without
+  // touching MonitoringMediaPanel or interrupting continuous video playback.
+  useEffect(() => {
+    if (!credential) return undefined;
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollResolution = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const data = await deviceSession();
+        if (!cancelled) {
+          setLastResolution(data?.lastResolution ?? data?.LastResolution ?? null);
+        }
+      } catch {
+        /* best-effort status poll; deviceMedia remains credential authority */
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    Promise.resolve().then(pollResolution);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      pollResolution();
+    }, 6000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [credential]);
+
   const endSession = async () => {
     setBusy(true);
+    setError('');
     try {
-      await stopIndependentSession();
-      deviceStore.clear();
-      setCredential('');
-      setMedia(null);
-    } catch (err) {
-      if (mountedRef.current) setError(getErrorMessage(err, 'Monitoring could not be stopped.'));
+      // POST /independent-monitoring/session/stop requires a parent bearer
+      // token. The nursery phone (this screen) only holds a device credential,
+      // so this call will be refused by the backend. We attempt it anyway in
+      // case the tab somehow has an account session, but we never depend on it.
+      // Regardless of the outcome, we stop locally: clear the credential, stop
+      // the feed and stop heartbeating. The backend session stays Active until
+      // the parent ends it from their app; it will time out as Disconnected
+      // after the device stops heartbeating.
+      try {
+        await stopIndependentSession();
+      } catch {
+        // Expected on a device-only tab: no bearer token to authorize the stop.
+        // Do not treat this as a user-facing failure - local monitoring stops.
+        if (mountedRef.current) {
+          setError(
+            'Monitoring stopped on this phone. The session remains active on the server until you end it from the parent app.',
+          );
+        }
+      }
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) {
+        deviceStore.clear();
+        setCredential('');
+        setMedia(null);
+        setDeviceStatus(null);
+        setBusy(false);
+      }
     }
   };
 
@@ -208,6 +277,68 @@ export default function MonitorCameraScreen() {
           failure={feeding.failure}
         />
         {error ? <p className={styles.errorToast} role="alert">{error}</p> : null}
+
+        {/* PHASE 5 - NURSERY FALLBACK PLAYBACK OVERLAY */}
+        {fallbackState.active && (
+          <div className={styles.fallbackOverlay} role="dialog" aria-modal="true">
+            <div className={styles.fallbackCard}>
+              <h2 className={styles.fallbackTitle}>
+                Comforting Message for {fallbackState.childName}
+              </h2>
+              <p className={styles.fallbackSubtitle}>
+                {fallbackState.mediaAvailable
+                  ? "Playing mother's soothing recording"
+                  : 'Nursery Fallback Activated'}
+              </p>
+
+              {fallbackState.mediaAvailable ? (
+                <>
+                  {fallbackState.contentType?.startsWith('audio/') ? (
+                    <audio
+                      ref={mediaElementRef}
+                      src={fallbackState.streamUrl}
+                      controls
+                      onEnded={handleFallbackEnded}
+                      onError={handleFallbackError}
+                      style={{ width: '100%' }}
+                    />
+                  ) : (
+                    <video
+                      ref={mediaElementRef}
+                      src={fallbackState.streamUrl}
+                      className={styles.fallbackVideo}
+                      playsInline
+                      controls
+                      onEnded={handleFallbackEnded}
+                      onError={handleFallbackError}
+                    />
+                  )}
+                  {fallbackState.autoplayBlocked && (
+                    <button
+                      type="button"
+                      className={styles.fallbackBtn}
+                      onClick={playFallbackManually}
+                    >
+                      🔊 Tap to Play Comforting Video
+                    </button>
+                  )}
+                </>
+              ) : (
+                <p style={{ color: '#FCA5A5', fontSize: '0.9rem', margin: '8px 0' }}>
+                  {fallbackState.noMediaMessage}
+                </p>
+              )}
+
+              <button
+                type="button"
+                className={styles.fallbackDismissBtn}
+                onClick={dismissFallback}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* PHASE 9.3 - CRY DETECTION IS RESTORED.
@@ -240,6 +371,21 @@ export default function MonitorCameraScreen() {
        * detector would try to report against a job scope it has no identity in.
        */}
       <div className={styles.cryDock}>
+        {lastResolution && (
+          <div className={styles.resolutionBanner} role="status" aria-live="polite">
+            <span className={styles.resolutionIcon} aria-hidden="true">✓</span>
+            <span>
+              Alert resolved by{' '}
+              <strong>{lastResolution.ResolvedByName ?? lastResolution.resolvedByName ?? 'Parent'}</strong>
+              {(lastResolution.ResolvedByRelation ?? lastResolution.resolvedByRelation)
+                ? ` (${lastResolution.ResolvedByRelation ?? lastResolution.resolvedByRelation})`
+                : ''}
+              {(lastResolution.ResolvedAtUtc ?? lastResolution.resolvedAtUtc)
+                ? ` · ${new Date(lastResolution.ResolvedAtUtc ?? lastResolution.resolvedAtUtc).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+                : ''}
+            </span>
+          </div>
+        )}
         <CryDetector independent embedded />
       </div>
 

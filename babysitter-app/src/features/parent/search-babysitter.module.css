@@ -598,3 +598,28 @@
   transform: scale(0.98);
 }
 
+/* Committed sitter card — visually disabled, cannot be selected */
+.committedCard {
+  opacity: 0.55;
+  filter: grayscale(0.4);
+  pointer-events: none;
+  cursor: not-allowed;
+  border: 2px dashed var(--color-border);
+  background: var(--color-surface-muted);
+}
+
+.committedCard .heartBtn {
+  display: none;
+}
+
+.committedMessage {
+  margin-top: 10px;
+  font-size: 11.5px;
+  color: var(--color-danger-strong);
+  font-weight: 600;
+  text-align: center;
+  padding: 6px 8px;
+  background: var(--color-danger-tint);
+  border-radius: 6px;
+}
+

@@ -71,23 +71,39 @@ const SERIES_STATE_BADGES = {
   },
 };
 
-const SeriesRequestCard = ({ group, isBusy, handleAccept, handleDecline }) => {
-  const [expanded, setExpanded] = useState(false);
+const SeriesRequestCard = ({ group, isBusy, handleAcceptSelected, handleDecline, onOpenDetails }) => {
   const { anchor, jobs, aggregate } = group;
   const { totalCount, startDate, endDate, totalPayment, perDayPayment, children, timeLabel } = aggregate;
   const startStr = startDate ? startDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : 'Flexible';
   const endStr = endDate ? endDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '';
   const dateRange = endStr && endStr !== startStr ? `${startStr} - ${endStr}` : startStr;
 
+  const invitedJobs = jobs.filter((j) => String(j.Status || '').toLowerCase() === 'invited');
+  const invitedIds = invitedJobs.map((j) => j.JobInvitation_ID);
+
   const state = seriesInvitationState(jobs);
   const badge = SERIES_STATE_BADGES[state];
-  const hasInvited = jobs.some((j) => String(j.Status || '').toLowerCase() === 'invited');
-  const panelId = `series-occurrences-${group.seriesId}`;
+  const hasInvited = invitedJobs.length > 0;
   const isAnchorPending = isBusy && isBusy === anchor?.JobInvitation_ID;
   const parentName = anchor?.ParentName || 'A parent';
 
+  const handleCardKeyDown = (e) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onOpenDetails();
+    }
+  };
+
   return (
-    <article className={styles.requestCard} aria-label={`Series from ${parentName}, ${dateRange}, ${weekdayPatternOf(jobs)}`}>
+    <article
+      className={styles.requestCard}
+      style={{ cursor: 'pointer' }}
+      tabIndex={0}
+      aria-label={`Series from ${parentName}, ${dateRange}, ${weekdayPatternOf(jobs)}. Open details`}
+      onClick={onOpenDetails}
+      onKeyDown={handleCardKeyDown}
+    >
       <div className={styles.seriesSummary}>
         <span className={styles.seriesBadge} style={{ background: badge.bg, color: badge.color, border: badge.border }}>
           🔁 Series · {totalCount} days · {badge.label}
@@ -103,25 +119,34 @@ const SeriesRequestCard = ({ group, isBusy, handleAccept, handleDecline }) => {
             <div className={styles.seriesPerDay}>(PKR {Number(perDayPayment).toLocaleString()} per day)</div>
           )}
         </div>
+        <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-primary)', marginTop: 4 }}>
+          Tap to inspect &amp; select occurrences →
+        </span>
       </div>
 
       {hasInvited ? (
-        <div className={styles.requestActions}>
+        <div className={styles.requestActions} onClick={(e) => e.stopPropagation()}>
           <button
             type="button"
-            disabled={isBusy}
+            disabled={isBusy || invitedIds.length === 0}
             className={styles.btnPrimary}
-            aria-label={`Accept series: ${dateRange}, ${totalCount} days`}
-            onClick={() => handleAccept(anchor.JobInvitation_ID, { isSeries: true })}
+            aria-label={`Accept all occurrences: ${invitedIds.length} days`}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleAcceptSelected(invitedIds, anchor.JobInvitation_ID);
+            }}
           >
-            {isAnchorPending ? 'Accepting…' : 'Accept series'}
+            {isAnchorPending ? 'Accepting…' : `Accept all (${invitedIds.length})`}
           </button>
           <button
             type="button"
             disabled={isBusy}
             className={styles.btnOutlineRed}
             aria-label={`Decline series: ${dateRange}, ${totalCount} days`}
-            onClick={() => handleDecline(anchor.JobInvitation_ID, { isSeries: true, days: jobs.length })}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleDecline(anchor.JobInvitation_ID, { isSeries: true, days: jobs.length });
+            }}
           >
             {isAnchorPending ? 'Declining…' : 'Decline series'}
           </button>
@@ -132,45 +157,6 @@ const SeriesRequestCard = ({ group, isBusy, handleAccept, handleDecline }) => {
             ? 'Accepted — waiting for the parent to hire you. These days appear under My Jobs once hired.'
             : 'No action needed on this series right now.'}
         </p>
-      )}
-
-      <button
-        type="button"
-        className={styles.expandToggle}
-        aria-expanded={expanded}
-        aria-controls={panelId}
-        aria-label={`${expanded ? 'Collapse' : 'Expand'} occurrence list for series ${dateRange}`}
-        onClick={() => setExpanded(!expanded)}
-      >
-        {expanded ? `Collapse ${totalCount} days ⬆` : `Expand to see all ${totalCount} days ⬇`}
-      </button>
-
-      {expanded && (
-        <div id={panelId} className={styles.occurrenceList} role="list" aria-label={`Occurrences of the series ${dateRange}`}>
-          {jobs.map((inv) => (
-            <div
-              key={inv.JobInvitation_ID}
-              role="listitem"
-              className={styles.occurrenceRow}
-              aria-label={`Day ${inv.SeriesOccurrenceIndex ?? ''} ${inv.JobDate ? new Date(inv.JobDate).toDateString() : 'flexible'}, ${inv.Status}`}
-            >
-              <div className={styles.occurrenceInfo}>
-                <span className={styles.occurrenceDate}>
-                  Day {inv.SeriesOccurrenceIndex} · {inv.JobDate
-                    ? new Date(inv.JobDate).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })
-                    : 'Flexible'}
-                </span>
-                <span className={styles.occurrenceStatus} data-status={String(inv.Status || '').toLowerCase()}>
-                  {inv.Status === 'Accepted' ? 'Accepted' : inv.Status === 'Invited' ? 'Awaiting response' : inv.Status}
-                </span>
-              </div>
-              <span className={styles.occurrencePay}>PKR {Number(inv.JobPayment || 0).toLocaleString()}</span>
-            </div>
-          ))}
-          <p className={styles.occurrenceHint}>
-            Accepting or declining applies to every day shown above — one series-wide action.
-          </p>
-        </div>
       )}
     </article>
   );
@@ -287,19 +273,36 @@ export default function JobRequest() {
     setTimeout(() => setRefreshing(false), 500);
   };
 
-  // Series-wide accept (backend cascades to every sibling row in one
-  // transaction). The action label on the card says so. `actionId` also acts
-  // as a global lock so no second action can start while one is pending.
   const handleAccept = async (invitationId) => {
     if (actionId != null) return;
     setActionId(invitationId);
     try {
       await API.acceptInvitation(invitationId);
-      toast.success('Series accepted! Waiting for the parent to hire.');
+      toast.success('Invitation accepted! Waiting for the parent to hire.');
       await loadInvitations(true);
     } catch (err) {
       toast.error(err?.message || 'Failed to accept invitation.');
-      await loadInvitations(true); // re-sync: the server may have partially changed state before the error
+      await loadInvitations(true);
+    } finally {
+      setActionId(null);
+    }
+  };
+
+  const handleAcceptSelected = async (invitationIds, anchorId) => {
+    if (actionId != null || !Array.isArray(invitationIds) || invitationIds.length === 0) return;
+    setActionId(anchorId);
+    try {
+      const res = await API.acceptSelectedInvitations(invitationIds);
+      const rejected = res?.rejectedCompetingCount ?? 0;
+      toast.success(
+        rejected > 0
+          ? `Accepted ${invitationIds.length} occurrence(s). ${rejected} conflicting request(s) from other parents were resolved.`
+          : `Accepted ${invitationIds.length} occurrence(s)!`
+      );
+      await loadInvitations(true);
+    } catch (err) {
+      toast.error(err?.message || 'Failed to accept selected occurrences.');
+      await loadInvitations(true);
     } finally {
       setActionId(null);
     }
@@ -403,13 +406,19 @@ export default function JobRequest() {
           {groupedInvitations.map((groupItem) => {
             if (groupItem.type === 'series') {
               return (
-                <SeriesRequestCard
-                  key={`group-${groupItem.seriesId}`}
-                  group={groupItem}
-                  isBusy={actionId}
-                  handleAccept={handleAccept}
-                  handleDecline={handleDecline}
-                />
+                  <SeriesRequestCard
+                    key={`group-${groupItem.seriesId}`}
+                    group={groupItem}
+                    isBusy={actionId}
+                    handleAcceptSelected={handleAcceptSelected}
+                    handleDecline={handleDecline}
+                    onOpenDetails={() => {
+                      const targetJobId = groupItem.anchor?.Job_ID || groupItem.seriesId;
+                      navigate(`/job-details/${targetJobId}?seriesId=${groupItem.seriesId}`, {
+                        state: { jobId: targetJobId, seriesId: groupItem.seriesId },
+                      });
+                    }}
+                  />
               );
             }
 

@@ -42,12 +42,12 @@ namespace WebApplication2.Controllers
         {
         }
 
-        public ParentController(IAccountService accountService, IChildService childService, IJobService jobService)
+        public ParentController(IAccountService accountService, IChildService childService, IJobService jobService, IJobInvitationService invitationService = null)
         {
             _accountService = accountService ?? throw new ArgumentNullException(nameof(accountService));
             _childService = childService ?? throw new ArgumentNullException(nameof(childService));
             _jobService = jobService ?? throw new ArgumentNullException(nameof(jobService));
-            _invitationService = new JobInvitationService();
+            _invitationService = invitationService ?? new JobInvitationService();
         }
         // ---------------- REGISTER (NOW MULTIPART) ----------------
         [HttpPost]
@@ -382,34 +382,37 @@ namespace WebApplication2.Controllers
                 // internally and creates exactly ONE Job regardless of child count.
                 var result = _jobService.CreateJobForSitter(dto);
 
-                // Auto-invite the target sitter so a JobInvitation row + notification
-                // are created. A failed invite never fails the booking itself.
-                // Phase 1A: for SERIES bookings the invite already happened INSIDE the
-                // creation transaction (all-or-nothing), so the separate post-create
-                // invite below runs ONLY for single-day bookings.
-                var inviteFailed = false;
-                var isSeriesBooking = string.Equals(dto.AvailabilityType, "Repeat Days", StringComparison.OrdinalIgnoreCase);
-                if (!isSeriesBooking)
+                // TASK-RR-01 / Phase 2: Check creation result explicitly before proceeding.
+                // A failure or missing schema must NEVER be reported as a successful creation (HTTP 200).
+                if (!result.Success)
                 {
-                    try
+                    if (result.PreferSingleDay)
                     {
-                        var invite = _invitationService.Invite(result.JobId, new InviteSittersDto
+                        return Content(HttpStatusCode.ServiceUnavailable, new
                         {
-                            ParentId = dto.ParentId,
-                            SitterIds = new List<int> { dto.SitterId }
+                            success = false,
+                            message = result.Message,
+                            preferSingleDay = true,
+                            PreferSingleDay = true
                         });
-                        inviteFailed = invite == null || !invite.Success;
                     }
-                    catch
-                    {
-                        inviteFailed = true;
-                    }
+
+                    return BadRequest(result.Message ?? "Job creation failed.");
                 }
+
+                // Auto-invite and notifications are executed INSIDE the creation transaction
+                // for both single-day and recurring series bookings in JobService (all-or-nothing atomicity).
+                var inviteFailed = false;
 
                 var response = new
                 {
                     message = result.Message,
-                    jobId = result.JobId
+                    jobId = result.JobId,
+                    jobSeries_ID = result.JobSeries_ID,
+                    JobSeries_ID = result.JobSeries_ID,
+                    seriesCount = result.SeriesCount,
+                    SeriesCount = result.SeriesCount,
+                    idempotentReplay = result.IdempotentReplay
                 };
                 if (inviteFailed)
                 {
@@ -417,6 +420,11 @@ namespace WebApplication2.Controllers
                     {
                         response.message,
                         response.jobId,
+                        response.jobSeries_ID,
+                        response.JobSeries_ID,
+                        response.seriesCount,
+                        response.SeriesCount,
+                        response.idempotentReplay,
                         invitationFailedJobIds = new List<int> { result.JobId }
                     });
                 }
@@ -561,6 +569,146 @@ namespace WebApplication2.Controllers
             // Any value that names the Sitter image folder directly.
             string firstSegment = v.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
             return firstSegment == "sitters";
+        }
+
+        // ── Task management on active jobs ──
+        // GET /api/parent/jobs/{jobId}/tasks — read current task allocation
+        [HttpGet]
+        [Route("jobs/{jobId}/tasks")]
+        public IHttpActionResult GetJobTasks(int jobId)
+        {
+            if (jobId <= 0)
+                return BadRequest("Job ID must be a positive integer.");
+
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                var result = _jobService.GetJobTasks(jobId, currentUserId);
+                if (result == null)
+                    return Content(HttpStatusCode.NotFound, "Job not found.");
+
+                return Ok(new
+                {
+                    jobId = result.Job_ID,
+                    taskAllocationVersion = result.TaskAllocationVersion,
+                    childTasks = result.ChildTasks,
+                    assignedTasks = result.AssignedTasks
+                });
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return Content(HttpStatusCode.Forbidden, ex.Message);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error retrieving tasks: " + ex.Message);
+            }
+        }
+
+        // POST /api/parent/jobs/{jobId}/tasks — upsert tasks for a child
+        // Body: { "childId": 6, "tasks": ["bottle-feeding", "diaper-change"] }
+        [HttpPost]
+        [Route("jobs/{jobId}/tasks")]
+        public IHttpActionResult UpdateJobTasks(int jobId, [FromBody] UpdateChildTasksDto dto)
+        {
+            if (jobId <= 0)
+                return BadRequest("Job ID must be a positive integer.");
+            if (dto == null)
+                return BadRequest("Request body is required.");
+            if (dto.ChildId <= 0)
+                return BadRequest("Child ID must be a positive integer.");
+
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                var result = _jobService.UpdateChildTasks(jobId, currentUserId, dto.ChildId, dto.Tasks);
+                return Ok(new
+                {
+                    message = "Tasks updated successfully.",
+                    jobId = result.Job_ID,
+                    taskAllocationVersion = result.TaskAllocationVersion,
+                    childTasks = result.ChildTasks,
+                    assignedTasks = result.AssignedTasks
+                });
+            }
+            catch (KeyNotFoundException)
+            {
+                return Content(HttpStatusCode.NotFound, "Job not found.");
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return Content(HttpStatusCode.Forbidden, ex.Message);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error updating tasks: " + ex.Message);
+            }
+        }
+
+        // DELETE /api/parent/jobs/{jobId}/tasks/{childId} — remove all tasks for a child
+        [HttpDelete]
+        [Route("jobs/{jobId}/tasks/{childId}")]
+        public IHttpActionResult RemoveJobTasks(int jobId, int childId)
+        {
+            if (jobId <= 0)
+                return BadRequest("Job ID must be a positive integer.");
+            if (childId <= 0)
+                return BadRequest("Child ID must be a positive integer.");
+
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                var result = _jobService.RemoveChildTasks(jobId, currentUserId, childId);
+                return Ok(new
+                {
+                    message = "Tasks removed successfully.",
+                    jobId = result.Job_ID,
+                    taskAllocationVersion = result.TaskAllocationVersion,
+                    childTasks = result.ChildTasks,
+                    assignedTasks = result.AssignedTasks
+                });
+            }
+            catch (KeyNotFoundException)
+            {
+                return Content(HttpStatusCode.NotFound, "Job not found.");
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return Content(HttpStatusCode.Forbidden, ex.Message);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error removing tasks: " + ex.Message);
+            }
         }
 
         [HttpGet]

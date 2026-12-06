@@ -10,6 +10,7 @@ import useMonitoring from '../../hooks/useMonitoring';
 import MonitoringStatusBar from '../../components/monitoring/MonitoringStatusBar';
 import FeedingRecordingsPanel from '../../components/monitoring/FeedingRecordingsPanel';
 import { formatLocalDate } from '../../utils/dateUtils';
+import { AVAILABLE_TASKS, resolveTaskLabel } from '../../utils/assignedTasks';
 import ParentBottomNav from '../../components/layout/ParentBottomNav';
 import AssignedTasksCard from '../../components/ui/AssignedTasksCard';
 import styles from './live-session.module.css';
@@ -43,6 +44,80 @@ export default function ParentActiveJobScreen() {
   const [ending, setEnding] = useState(false);
   const [endError, setEndError] = useState(null);
   const [imgError, setImgError] = useState(false);
+
+  // ── Active-job task management (Phase 2B) ──
+  const [taskManagingChildId, setTaskManagingChildId] = useState(null);
+  const [taskLoading, setTaskLoading] = useState(false);
+  const [taskError, setTaskError] = useState(null);
+  const [taskSuccess, setTaskSuccess] = useState(null);
+
+  const refreshJob = async () => {
+    if (!numericJobId) return;
+    try {
+      const data = await API.getJobDetails(numericJobId);
+      if (data) setJob((prev) => ({ ...(prev || {}), ...data }));
+    } catch {
+      /* refresh best-effort; the last known state remains on screen */
+    }
+  };
+
+  const handleAddTask = async (childId, taskId) => {
+    if (!numericJobId) return;
+    setTaskLoading(true);
+    setTaskError(null);
+    setTaskSuccess(null);
+    try {
+      // Read current tasks for the child, append the new task, write back.
+      const current = job?.ChildTasks ?? job?.childTasks ?? [];
+      const entry = Array.isArray(current)
+        ? current.find((e) => Number(e.ChildId ?? e.childId) === Number(childId))
+        : null;
+      const currentTasks = entry ? (entry.Tasks ?? entry.tasks ?? []) : [];
+      if (currentTasks.includes(taskId)) {
+        setTaskSuccess(`Task already assigned for ${childId}.`);
+        await refreshJob();
+        return;
+      }
+      const nextTasks = [...currentTasks, taskId];
+      await API.updateJobTasks(numericJobId, childId, nextTasks);
+      setTaskSuccess(`Task added for ${childId}.`);
+      await refreshJob();
+    } catch (err) {
+      const msg = err?.response?.data?.message || err?.message || 'Failed to add task.';
+      setTaskError(msg);
+    } finally {
+      setTaskLoading(false);
+    }
+  };
+
+  const handleRemoveTask = async (childId, taskId) => {
+    if (!numericJobId) return;
+    setTaskLoading(true);
+    setTaskError(null);
+    setTaskSuccess(null);
+    try {
+      // Read current tasks for the child, remove the target, write back.
+      const current = job?.ChildTasks ?? job?.childTasks ?? [];
+      const entry = Array.isArray(current)
+        ? current.find((e) => Number(e.ChildId ?? e.childId) === Number(childId))
+        : null;
+      const currentTasks = entry ? (entry.Tasks ?? entry.tasks ?? []) : [];
+      const nextTasks = currentTasks.filter((t) => t !== taskId);
+      await API.updateJobTasks(numericJobId, childId, nextTasks);
+      setTaskSuccess(`Task removed for ${childId}.`);
+      await refreshJob();
+    } catch (err) {
+      const msg = err?.response?.data?.message || err?.message || 'Failed to remove task.';
+      setTaskError(msg);
+    } finally {
+      setTaskLoading(false);
+    }
+  };
+
+  const clearTaskFeedback = () => {
+    setTaskError(null);
+    setTaskSuccess(null);
+  };
 
   // Hydrate from the API: location.state.job is only a fast-paint
   // snapshot (it can be stale, e.g. missing SessionStartedAt), so
@@ -621,12 +696,135 @@ export default function ParentActiveJobScreen() {
         </div>
       </div>
 
-      {/* ── Phase 10.0 — ASSIGNED TASKS (read-only) ─
+      {/* ── Phase 10.0 — ASSIGNED TASKS (read-only display) ─
           The exact allocation the parent selected at booking time, returned
           server-side by the job-details endpoint. Sits directly below the
           session/monitoring card and above the bottom navigation. Missing or
           NULL task data resolves to the calm empty state. */}
-      <AssignedTasksCard assignedTasks={job.AssignedTasks ?? job.assignedTasks} />
+      <AssignedTasksCard
+        taskAllocationVersion={job.TaskAllocationVersion ?? job.taskAllocationVersion}
+        children={job.Children ?? job.children}
+        childTasks={job.ChildTasks ?? job.childTasks}
+        assignedTasks={job.AssignedTasks ?? job.assignedTasks}
+      />
+
+      {/* ── Phase 2B — Parent task management (add/remove during active job) ── */}
+      {sessionChildren.length > 0 && (
+        <div className={styles.taskManageCard}>
+          <div className={styles.taskManageHeader}>
+            <span className={styles.taskManageLabel}>Manage Tasks</span>
+            <span className={styles.taskManageHint}>Add or remove tasks for a child during this session</span>
+          </div>
+
+          {taskError && (
+            <p className={styles.taskManageError} role="alert">{taskError}</p>
+          )}
+          {taskSuccess && (
+            <p className={styles.taskManageSuccess} role="status">{taskSuccess}</p>
+          )}
+
+          <div className={styles.taskChildGroups}>
+            {sessionChildren.map((child) => {
+              const cId = Number(child.Child_ID ?? child.ChildId ?? child.id);
+              const isEditing = taskManagingChildId === cId;
+              const childEntry = Array.isArray(job?.ChildTasks ?? job?.childTasks)
+                ? (job.ChildTasks ?? job.childTasks).find(
+                    (e) => Number(e.ChildId ?? e.childId) === cId
+                  )
+                : null;
+              const currentTasks = childEntry
+                ? (childEntry.Tasks ?? childEntry.tasks ?? []).map((t) =>
+                    typeof t === 'string' ? { id: t, label: resolveTaskLabel(t) ?? t } : t
+                  )
+                : [];
+              const assignedIds = new Set(currentTasks.map((t) => t.id));
+              const availableTasks = AVAILABLE_TASKS.filter((t) => !assignedIds.has(t.id));
+
+              return (
+                <div key={cId} className={styles.taskChildGroup}>
+                  <div className={styles.taskChildHeader}>
+                    <span className={styles.taskChildEmoji} aria-hidden="true">🧸</span>
+                    <span className={styles.taskChildName}>{child.ChildName ?? `Child #${cId}`}</span>
+                    {child.ChildAge != null && (
+                      <span className={styles.taskChildAge}>({child.ChildAge} yrs)</span>
+                    )}
+                  </div>
+
+                  <ul className={styles.taskList}>
+                    {currentTasks.length === 0 ? (
+                      <li className={styles.taskQuiet}>No tasks assigned.</li>
+                    ) : (
+                      currentTasks.map((task) => (
+                        <li key={task.id} className={styles.taskRow}>
+                          <span className={styles.taskLabel}>{task.label}</span>
+                          <button
+                            type="button"
+                            className={styles.taskRemoveBtn}
+                            aria-label={`Remove ${task.label} for ${child.ChildName}`}
+                            onClick={() => {
+                              setTaskManagingChildId(null);
+                              handleRemoveTask(cId, task.id);
+                            }}
+                          >
+                            ✕
+                          </button>
+                        </li>
+                      ))
+                    )}
+                  </ul>
+
+                  <div className={styles.taskAddRow}>
+                    {isEditing ? (
+                      <div className={styles.taskAddControls}>
+                        <select
+                          className={styles.taskSelect}
+                          value=""
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (!val) return;
+                            setTaskManagingChildId(null);
+                            handleAddTask(cId, val);
+                          }}
+                        >
+                          <option value="">+ Add task</option>
+                          {availableTasks.map((t) => (
+                            <option key={t.id} value={t.id}>{t.label}</option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className={styles.taskCancelBtn}
+                          onClick={() => setTaskManagingChildId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className={styles.taskAddBtn}
+                        disabled={taskLoading}
+                        onClick={() => {
+                          setTaskManagingChildId(cId);
+                          clearTaskFeedback();
+                        }}
+                      >
+                        {availableTasks.length === 0
+                          ? 'All tasks assigned'
+                          : `Add task for ${child.ChildName ?? 'this child'}`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {taskLoading && (
+            <p className={styles.taskManageQuiet}>Saving…</p>
+          )}
+        </div>
+      )}
 
       {/* ── PHASE 3: FEEDING RECORDINGS (cinematic history, mandate C) ──
           A distinct section below the session cards, consuming the EXISTING

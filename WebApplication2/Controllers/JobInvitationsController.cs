@@ -35,7 +35,11 @@ namespace WebApplication2.Controllers
             if (current <= 0) return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
             if (dto.ParentId != current) return Content(HttpStatusCode.Forbidden, "Not your job.");
             var result = _svc.Invite(jobId, dto);
-            if (!result.Success) return BadRequest(result.Message);
+            if (!result.Success)
+            {
+                if (result.IsConflict) return Content(HttpStatusCode.Conflict, new { message = result.Message });
+                return BadRequest(result.Message);
+            }
             return Ok(new { message = result.Message });
         }
 
@@ -58,7 +62,11 @@ namespace WebApplication2.Controllers
             if (current <= 0) return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
             if (dto.ParentId != current) return Content(HttpStatusCode.Forbidden, "Not your job.");
             var result = _svc.Hire(jobId, dto);
-            if (!result.Success) return BadRequest(result.Message);
+            if (!result.Success)
+            {
+                if (result.IsConflict) return Content(HttpStatusCode.Conflict, new { message = result.Message });
+                return BadRequest(result.Message);
+            }
             return Ok(new { message = result.Message });
         }
     }

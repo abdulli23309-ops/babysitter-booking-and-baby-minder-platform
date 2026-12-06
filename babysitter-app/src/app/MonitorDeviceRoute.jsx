@@ -36,7 +36,7 @@ export default function MonitorDeviceRoute() {
   // directly here would miss the localStorage->sessionStorage migration it
   // performs, and would reintroduce a hardcoded key.)
   if (hasToken()) {
-    return <Navigate to="/independent-monitoring" replace />;
+    return <Navigate to="/baby-monitoring" replace />;
   }
 
   return <CryDetector independent embedded />;

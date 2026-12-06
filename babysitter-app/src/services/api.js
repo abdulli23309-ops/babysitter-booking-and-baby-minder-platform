@@ -27,6 +27,7 @@ export const API = {
   // Sitter invitations flow
   getSitterInvitations: () => apiGet('/sitter/invitations'),
   acceptInvitation: (invitationId) => apiPost(`/sitter/invitations/${invitationId}/accept`, {}),
+  acceptSelectedInvitations: (invitationIds) => apiPost('/sitter/invitations/accept-selected', { InvitationIds: invitationIds }),
   declineInvitation: (invitationId) => apiPost(`/sitter/invitations/${invitationId}/decline`, {}),
   declineInvitationByJob: (jobId) => apiPost(`/sitter/invitations/decline-by-job/${jobId}`, {}),
 
@@ -56,6 +57,9 @@ export const API = {
   // Phase 8D: sitter releases a single assigned day of a series back to Open.
   declineDay: (jobId) => apiPost(`/jobs/decline-day/${jobId}`, {}),
 
+  // Cancel selected pending (Open) occurrences of a series
+  cancelSelectedJobs: (jobIds, reason) => apiPost('/jobs/cancel-selected', { JobIds: jobIds, Reason: reason }),
+
   // Clear all availability for a sitter
   clearAllAvailability: (sitterId) => apiDelete(`/matching/availability/clear/${sitterId}`),
 
@@ -84,6 +88,16 @@ export const API = {
     if (payload.HourlyRate !== undefined) body.HourlyRate = payload.HourlyRate;
     return apiPost('/matching/availability/save', body);
   },
+
+  // ---- Recurring weekly availability rules (sitter) ----
+  // All routes require [SessionAuthorize(Roles = "Sitter")]. The feature flag
+  // EnableRecurringRules must be "true" on the backend for these to work;
+  // when off, every call returns 400 "Recurring availability rules are currently disabled."
+  createRecurringRule: (dto) => apiPost('/api/recurring-rules/create', dto),
+  getRecurringRules: () => apiGet('/api/recurring-rules'),
+  updateRecurringRule: (ruleId, dto) => apiPut(`/api/recurring-rules/${ruleId}`, dto),
+  setRecurringRuleActive: (ruleId, isActive) => apiPost(`/api/recurring-rules/${ruleId}/active`, { IsActive: isActive }),
+  deleteRecurringRule: (ruleId) => apiDelete(`/api/recurring-rules/${ruleId}`),
 
   // ---- Parent: children (replaces raw fetch on child screens) ----
   getChildren: (parentId) => apiGet(`/parent/children/${parentId}`),
@@ -148,6 +162,16 @@ export const API = {
   getParentJobs: (parentId) => apiGet(`/parent/jobs/${parentId}`),
   getJobById: (jobId) => apiGet(`/parent/job/${jobId}`),
 
+  // ---- Active-job task management (Phase 2B) ----
+  // GET /api/parent/jobs/{jobId}/tasks — read current task allocation
+  getJobTasks: (jobId) => apiGet(`/parent/jobs/${jobId}/tasks`),
+  // POST /api/parent/jobs/{jobId}/tasks — upsert tasks for a child
+  updateJobTasks: (jobId, childId, tasks) =>
+    apiPost(`/parent/jobs/${jobId}/tasks`, { ChildId: childId, Tasks: tasks }),
+  // DELETE /api/parent/jobs/{jobId}/tasks/{childId} — remove all tasks for a child
+  removeJobTasks: (jobId, childId) =>
+    apiDelete(`/parent/jobs/${jobId}/tasks/${childId}`),
+
   // ---- Parent self-service profile (GET/PUT api/parent/{parentId}/profile; PascalCase JSON) ----
   // GET returns ParentProfileDto { Parent_ID, FullName, EmailAddress, Username,
   // PhoneNumber, PictureAddress, Address }; PUT accepts UpdateParentProfileDto
@@ -206,6 +230,208 @@ export const API = {
   // axios passes a DELETE body through the `data` key of the config object.
   disableDnd: (jobId, childId) => apiDelete('/monitoring/dnd', { data: { jobId, childId } }),
   getDndStates: (jobId, childId, config) => apiGet(`/monitoring/dnd?jobId=${jobId}&childId=${childId}`, config),
+
+  // ==========================================================================
+  // PHASE 15 & PHASE 2 — Family Guardians, Co-Parent Pairing, Emergency Escalation & Soothing Media
+  // ==========================================================================
+  getFamilyAccount: (config) => apiGet('/family/account', config),
+  createPairingCode: (sharedChildIds, relation) =>
+    apiPost('/family/pairing/code', { SharedChildIds: sharedChildIds, Relation: relation }),
+  validatePairingCode: (code) => apiPost('/family/pairing/validate', { code }),
+  acceptPairingCode: (code, acceptedChildIds, confirm, confirmUpgradeExistingGuardians) =>
+    apiPost('/family/pairing/accept', { code, acceptedChildIds, confirm, confirmUpgradeExistingGuardians }),
+  leaveFamily: (confirm) => apiPost('/family/leave', { confirm }),
+  regenerateFamilyLinkingCode: () => apiPost('/family/account/regenerate-code'),
+  joinFamily: (linkingCode, relation) => apiPost('/family/join', { linkingCode, relation }),
+  getFamilyMembers: (config) => apiGet('/family/members', config),
+  decideFamilyJoinRequest: (id, approve) => apiPost(`/family/members/${id}/decide`, { approve }),
+  revokeFamilyMember: (id) => apiDelete(`/family/members/${id}`),
+  setEmergencyContact: (id, isEmergencyContact, priority, timeoutSeconds) =>
+    apiPost(`/family/members/${id}/emergency`, { isEmergencyContact, priority, timeoutSeconds }),
+  removeEmergencyContact: (id) => apiDelete(`/family/members/${id}/emergency`),
+  reorderEmergencyContacts: (updates) => apiPost('/family/emergency/reorder', updates),
+  getFamilyChildren: (config) => apiGet('/family/children', config),
+
+  // ---- Phase 3: Emergency Guardian Management ----
+  // GET /api/family/guardians?childId=  — guardians for a child with priority + CanApprovePause
+  getEmergencyGuardians: (childId, config) =>
+    apiGet(`/family/guardians?childId=${childId}`, config),
+
+  // POST /api/family/guardians  — add an emergency guardian for a child
+  addEmergencyGuardian: (childId, relation, priority, timeoutSeconds, guardianParentId) =>
+    apiPost('/family/guardians', { childId, relation, priority, timeoutSeconds, guardianParentId }),
+
+  // DELETE /api/family/guardians/{guardianParentId}?childId=  — remove guardian from child
+  removeEmergencyGuardian: (guardianParentId, childId) =>
+    apiDelete(`/family/guardians/${guardianParentId}?childId=${childId}`),
+
+  // PUT /api/family/guardians/{guardianParentId}/pause-permission  — toggle child-specific CanApprovePause
+  setGuardianPausePermission: (guardianParentId, childId, canApprovePause) =>
+    apiPut(`/family/guardians/${guardianParentId}/pause-permission`, {
+      ChildId: childId,
+      CanApprovePause: Boolean(canApprovePause),
+    }),
+
+  // PUT /api/family/guardians/{guardianParentId}/escalation  — set child-specific priority (1..3 or null) & timeout (15..180s)
+  setChildGuardianEscalation: (guardianParentId, childId, emergencyPriority, emergencyTimeoutSeconds) =>
+    apiPut(`/family/guardians/${guardianParentId}/escalation`, {
+      ChildId: childId,
+      EmergencyPriority: emergencyPriority === '' || emergencyPriority === null ? null : Number(emergencyPriority),
+      EmergencyTimeoutSeconds: Number(emergencyTimeoutSeconds),
+    }),
+
+  // PUT /api/family/children/{childId}/guardians/reorder  — atomically reorder child-specific guardian priorities & timeouts
+  reorderChildGuardians: (childId, items) =>
+    apiPut(`/family/children/${childId}/guardians/reorder`, { Items: items }),
+  // PUT /api/family/parents/reorder — atomically reorder parent-tier contacts & timeouts (Primary Parent only)
+  reorderParentContacts: (items) =>
+    apiPut('/family/parents/reorder', { Items: items }),
+  // GET /api/family/children/{childId}/escalation-sequence — authoritative ordered escalation sequence
+  getChildEscalationSequence: (childId, config) =>
+    apiGet(`/family/children/${childId}/escalation-sequence`, config),
+  // Emergency Guardian Pairing Code
+  // POST /api/family/emergency-guarding/pairing-code - generate a 5-min single-use pairing code for 1..N children
+  generateEmergencyGuardianPairingCode: (childIdsOrId, relation) => {
+    const childIds = Array.isArray(childIdsOrId)
+      ? childIdsOrId.map((id) => Number(id)).filter((id) => id > 0)
+      : childIdsOrId
+        ? [Number(childIdsOrId)].filter((id) => id > 0)
+        : [];
+    return apiPost(`/family/emergency-guarding/pairing-code`, {
+      ChildId: childIds[0] || 0,
+      ChildIds: childIds,
+      Relation: relation,
+    });
+  },
+  // POST /api/family/emergency-guarding/pairing/validate - read-only preview for the guardian
+  // before accepting (children + relationship + expiry). Does not redeem or mutate state.
+  validateEmergencyGuardianPairingCode: (code) =>
+    apiPost(`/family/emergency-guarding/pairing/validate`, { code }),
+  // POST /api/family/emergency-guarding/pairing/accept - accept the pairing code (guardian)
+  acceptEmergencyGuardianPairingCode: (code, confirm, acceptedChildIds) =>
+    apiPost(`/family/emergency-guarding/pairing/accept`, {
+      code,
+      confirm,
+      acceptedChildIds: Array.isArray(acceptedChildIds) ? acceptedChildIds : undefined,
+    }),
+
+  // Unified Family Account Pairing abstraction:
+  // Routes Father/Mother -> CoParent workflow; all other relationships -> Emergency Guardian workflow.
+  generateFamilyInvitationCode: async ({ selectedChildIds, childId, relation, customRelation }) => {
+    const childIds = Array.isArray(selectedChildIds)
+      ? selectedChildIds.map((id) => Number(id)).filter((id) => id > 0)
+      : childId
+        ? [Number(childId)].filter((id) => id > 0)
+        : [];
+
+    if (childIds.length === 0) {
+      throw new Error('Please select at least one child before generating an invitation code.');
+    }
+    const cleanRelation = (relation || '').trim();
+    if (!cleanRelation) {
+      throw new Error('Please select who you are inviting.');
+    }
+
+    const isCoParent = cleanRelation === 'Father' || cleanRelation === 'Mother';
+    if (isCoParent) {
+      const res = await API.createPairingCode(childIds, cleanRelation);
+      return { ...res, accessType: 'CoParent', relation: cleanRelation };
+    }
+
+    let resolvedRelation = cleanRelation;
+    if (cleanRelation === 'Other') {
+      const trimmedCustom = (customRelation || '').trim();
+      if (!trimmedCustom || trimmedCustom.length < 2) {
+        throw new Error('Please specify your relationship with the child (at least 2 characters).');
+      }
+      if (trimmedCustom.length > 50) {
+        throw new Error('Relationship must be 50 characters or fewer.');
+      }
+      resolvedRelation = trimmedCustom;
+    }
+
+    const res = await API.generateEmergencyGuardianPairingCode(childIds, resolvedRelation);
+    return { ...res, accessType: 'EmergencyGuardian', relation: resolvedRelation };
+  },
+
+  resolveInvitationType: (code) => apiPost('/family/invitation/resolve', { code }),
+  getMyGuardianChildAccess: (config) => apiGet('/family/guardian-access', config),
+
+  validateFamilyInvitationCode: async (code) => {
+    const cleaned = (code || '').trim().toUpperCase();
+    if (!cleaned) {
+      throw new Error('Please enter an invitation code.');
+    }
+
+    // Step 1: Server-side purpose resolution (no guessing or blind Co-Parent fallback)
+    const resolved = await API.resolveInvitationType(cleaned);
+
+    if (resolved?.InvitationType === 'CoParent') {
+      const coParentPreview = await API.validatePairingCode(cleaned);
+      return {
+        ...coParentPreview,
+        accessType: 'CoParent',
+        relation: 'Co-Parent',
+      };
+    }
+
+    if (resolved?.InvitationType === 'EmergencyGuardian') {
+      const guardianPreview = await API.validateEmergencyGuardianPairingCode(cleaned);
+      return {
+        ...guardianPreview,
+        accessType: 'EmergencyGuardian',
+        relation: guardianPreview.Relation,
+      };
+    }
+
+    throw new Error('The pairing code is invalid or expired.');
+  },
+
+  acceptFamilyInvitationCode: async ({ code, accessType, previewData, consentUpgrades }) => {
+    const cleaned = (code || '').trim().toUpperCase();
+    if (!cleaned) {
+      throw new Error('Invitation code is required.');
+    }
+
+    if (accessType === 'CoParent') {
+      const childIds = (previewData?.SharedChildren || []).map((c) => c.ChildId);
+      return API.acceptPairingCode(cleaned, childIds, true, Boolean(consentUpgrades));
+    }
+
+    if (accessType === 'EmergencyGuardian') {
+      const childIds = Array.isArray(previewData?.Children) && previewData.Children.length > 0
+        ? previewData.Children.map((c) => c.ChildId)
+        : previewData?.ChildId
+          ? [previewData.ChildId]
+          : undefined;
+      return API.acceptEmergencyGuardianPairingCode(cleaned, true, childIds);
+    }
+
+    throw new Error('Unsupported invitation type.');
+  },
+
+  // Soothing Media
+  uploadSoothingMedia: (childId, formData) =>
+    apiPost(`/family/children/${childId}/soothing-media`, formData),
+  getSoothingMedia: (childId, config) => apiGet(`/family/children/${childId}/soothing-media`, config),
+  getSoothingMediaBlob: (childId) =>
+    apiClient.get(`/family/children/${childId}/soothing-media/stream`, { responseType: 'blob' }).then((res) => res.data),
+  deleteSoothingMedia: (childId) => apiDelete(`/family/children/${childId}/soothing-media`),
+
+  // Cry Escalation
+  triggerCryEscalation: (childId, jobId, alertId) =>
+    apiPost('/family/escalation/trigger', { childId, jobId, alertId }),
+  triggerTestCryAlert: (childId) =>
+    apiPost(`/family/children/${childId}/test-cry-alert`, {}),
+  advanceTestCryAlert: (alertId) =>
+    apiPost(`/family/escalation/${alertId}/advance-test`, {}),
+  acknowledgeCryEscalation: (alertId) =>
+    apiPost(`/family/escalation/${alertId}/acknowledge`),
+  processDueCryEscalations: () => apiPost('/family/escalation/process'),
+  getCryEscalationStatus: (alertId, config) => apiGet(`/family/escalation/${alertId}`, config),
+  getActiveCryEscalationForChild: (childId, config) =>
+    apiGet(`/family/children/${childId}/active-escalation`, config),
+  getCryEscalationHistory: (alertId, config) => apiGet(`/family/escalation/${alertId}/history`, config),
 
   // ==========================================================================
   // PHASE 3/4/5/6 + PHASE 8 - monitoring session, heartbeat and cry incident

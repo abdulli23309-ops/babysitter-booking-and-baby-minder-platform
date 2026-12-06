@@ -222,16 +222,38 @@ namespace WebApplication2.Infrastructure
             if (currentUserId <= 0 || !isParent)
                 return MonitoringDenial.InvalidRole;
 
-            int guardianCount = db.Database.SqlQuery<int>(
-                "SELECT COUNT(*) FROM ChildGuardian WHERE Child_ID = @p0 AND Parent_ID = @p1 AND IsDeleted = 0",
+            int parentGuardianCount = db.Database.SqlQuery<int>(
+                @"SELECT COUNT(*)
+                  FROM dbo.Child c
+                  WHERE c.Child_ID = @p0 AND c.IsDeleted = 0
+                    AND (
+                        c.Parent_ID = @p1
+                        OR EXISTS (
+                            SELECT 1 FROM dbo.ChildGuardian cg
+                            WHERE cg.Child_ID = c.Child_ID
+                              AND cg.Parent_ID = @p1
+                              AND cg.IsDeleted = 0
+                              AND (
+                                  cg.IsPrimary = 1
+                                  OR cg.Relation IN ('Mother', 'Father', 'CoParent', 'Parent')
+                                  OR EXISTS (
+                                      SELECT 1 FROM dbo.FamilyMember fm
+                                      INNER JOIN dbo.FamilyAccount fa ON fa.Family_ID = fm.Family_ID AND fa.IsDeleted = 0
+                                      WHERE fm.Parent_ID = @p1
+                                        AND fm.MemberRole IN ('Primary', 'CoParent')
+                                        AND fm.Status = 'Approved'
+                                        AND fm.IsDeleted = 0
+                                        AND (fa.PrimaryParent_ID = c.Parent_ID
+                                             OR EXISTS (SELECT 1 FROM dbo.ChildGuardian cg2 WHERE cg2.Child_ID = c.Child_ID AND cg2.Parent_ID = fa.PrimaryParent_ID AND cg2.IsDeleted = 0))
+                                  )
+                              )
+                        )
+                    )",
                 childId, currentUserId).Single();
-            if (guardianCount == 0)
+            if (parentGuardianCount == 0)
                 return MonitoringDenial.NotGuardian;
 
-            int childCount = db.Database.SqlQuery<int>(
-                "SELECT COUNT(*) FROM Child WHERE Child_ID = @p0 AND IsDeleted = 0",
-                childId).Single();
-            return childCount == 0 ? MonitoringDenial.ChildNotFound : MonitoringDenial.Allowed;
+            return MonitoringDenial.Allowed;
         }
 
         /// <summary>
