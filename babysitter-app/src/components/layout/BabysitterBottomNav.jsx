@@ -2,12 +2,10 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import styles from './bottom-nav.module.css';
 
 const Icons = {
-  dashboard: () => (
+  home: () => (
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <rect x="3" y="3" width="7" height="7" />
-      <rect x="14" y="3" width="7" height="7" />
-      <rect x="14" y="14" width="7" height="7" />
-      <rect x="3" y="14" width="7" height="7" />
+      <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+      <polyline points="9 22 9 12 15 12 15 22" />
     </svg>
   ),
   jobs: () => (
@@ -40,7 +38,7 @@ const Icons = {
 };
 
 const tabs = [
-  { icon: 'dashboard', label: 'Dashboard', route: '/babysitter-dashboard', matches: ['/babysitter-dashboard', '/menu'] },
+  { icon: 'home', label: 'Home', route: '/babysitter-dashboard', matches: ['/babysitter-dashboard', '/menu'] },
   { icon: 'jobs', label: 'Jobs', route: '/job-request', matches: ['/job-request', '/babysitter-my-jobs', '/active-job-details', '/upcoming-job-details', '/completed-job-details', '/job-details', '/baby-monitoring'] },
   { icon: 'schedule', label: 'Schedule', route: '/set-availability', matches: ['/set-availability'] },
   { icon: 'earnings', label: 'Earnings', route: '/earnings', matches: ['/earnings'] },

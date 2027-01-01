@@ -47,6 +47,7 @@ import BabyMonitoringScreen from '../features/parent/BabyMonitoringScreen';
 import ChildCryAlertScreen from '../features/parent/ChildCryAlertScreen';
 import SupportScreen from '../features/support/SupportScreen';
 import FamilyManagementScreen from '../features/parent/FamilyManagementScreen';
+import BlockedSittersScreen from '../features/parent/BlockedSittersScreen';
 import MonitorDeviceScreen from './MonitorDeviceScreen';
 import MonitorDeviceRoute from './MonitorDeviceRoute';
 
@@ -94,6 +95,7 @@ function App() {
               <Route path="/child-profile" element={<ProtectedRoute allowedRoles={['parent']}><ChildProfile /></ProtectedRoute>} />
               <Route path="/parent-profile" element={<Navigate to="/my-profile" replace />} />
               <Route path="/search-babysitter" element={<ProtectedRoute allowedRoles={['parent']}><SearchBabysitter /></ProtectedRoute>} />
+              <Route path="/blocked-sitters" element={<ProtectedRoute allowedRoles={['parent']}><BlockedSittersScreen /></ProtectedRoute>} />
               <Route path="/my-jobs" element={<ProtectedRoute allowedRoles={['parent']}><MyJobsScreen /></ProtectedRoute>} />
               <Route path="/booking-status/:jobId" element={<ProtectedRoute allowedRoles={['parent']}><BookingStatus /></ProtectedRoute>} />
               <Route path="/update-child-profile" element={<ProtectedRoute allowedRoles={['parent']}><UpdateChildProfileScreen /></ProtectedRoute>} />

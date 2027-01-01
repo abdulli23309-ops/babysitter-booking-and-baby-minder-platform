@@ -7,6 +7,7 @@ using System.Net;
 using System.Text;
 using System.Web.Http;
 using WebApplication2.DTOs;
+using WebApplication2.Enums;
 using WebApplication2.Infrastructure;
 using WebApplication2.Models;
 using WebApplication2.Services.Implementations;
@@ -264,6 +265,7 @@ namespace WebApplication2.Controllers
         // job+child+session, so a repeatedly firing detector cannot create a
         // burst of incidents or an escalation storm).
         [HttpPost]
+        [AllowAnonymous]
         [Route("cry")]
         public IHttpActionResult CreateCryIncident([FromBody] CryIncidentRequest request)
         {
@@ -277,18 +279,15 @@ namespace WebApplication2.Controllers
             // runs BEFORE it: a caller must present a valid, unrevoked, unexpired
             // monitoring-device credential whose child matches the requested
             // child. A parent or sitter bearer token - or any other authenticated
-            // user - is refused here, so hiding the detector in the UI is a
-            // convenience rather than the security control.
-            //
-            // The job-scoped device credential is deferred (see the note above);
-            // until it exists this endpoint admits no one, which is the intended
-            // secure state rather than a temporary loophole.
-            if (!TryAuthorizeMonitorDeviceCry(request.ChildId, out string cryDenial))
+            // user - is refused here. [AllowAnonymous] bypasses [SessionAuthorize]
+            // so X-Monitor-Device requests can reach TryAuthorizeMonitorDeviceCry.
+            int deviceParentId;
+            if (!TryAuthorizeMonitorDeviceCry(request.ChildId, out deviceParentId, out string cryDenial))
                 return Content(HttpStatusCode.Forbidden, cryDenial);
 
             return CryAction(
                 () => _cryIncidentService.CreateIncident(
-                    request.JobId, request.ChildId, ClaimsPrincipalHelper.GetUserId(), ClaimsPrincipalHelper.GetRole()),
+                    request.JobId, request.ChildId, deviceParentId, UserRole.Parent.ToDisplayString()),
                 "create failed for job " + request.JobId + ", child " + request.ChildId);
         }
 
@@ -304,8 +303,9 @@ namespace WebApplication2.Controllers
         /// then re-checked by the normal MonitoringAccess chain inside CryAction,
         /// so a device credential still cannot be used to reach another family.
         /// </summary>
-        private bool TryAuthorizeMonitorDeviceCry(int childId, out string denial)
+        private bool TryAuthorizeMonitorDeviceCry(int childId, out int deviceParentId, out string denial)
         {
+            deviceParentId = 0;
             denial = null;
 
             if (Request == null)
@@ -343,13 +343,13 @@ namespace WebApplication2.Controllers
                     .Replace("-", string.Empty).ToLowerInvariant();
             }
 
-            int matching;
+            int parentId;
             using (var db = new BabySitterBooking_and_BabyMinderEntities())
             {
                 // Same validity rules as the independent device flow, plus the
                 // explicit child match so one device cannot report another child.
-                matching = db.Database.SqlQuery<int>(
-                    @"SELECT COUNT(*) FROM dbo.MonitoringDeviceSession d
+                parentId = db.Database.SqlQuery<int>(
+                    @"SELECT TOP 1 s.Parent_ID FROM dbo.MonitoringDeviceSession d
                       JOIN dbo.IndependentMonitoringSession s
                         ON s.IndependentMonitoringSession_ID = d.IndependentMonitoringSession_ID
                       JOIN dbo.Child c ON c.Child_ID = s.Child_ID AND c.IsDeleted = 0
@@ -358,10 +358,10 @@ namespace WebApplication2.Controllers
                         AND d.ExpiresAtUtc > GETUTCDATE()
                         AND s.Status = 'Active'
                         AND s.IsDeleted = 0
-                        AND s.Child_ID = @p1", hash, childId).Single();
+                        AND s.Child_ID = @p1", hash, childId).FirstOrDefault();
             }
 
-            if (matching == 0)
+            if (parentId <= 0)
             {
                 // One message for every failure so the endpoint cannot be used to
                 // probe whether a credential exists or which child it belongs to.
@@ -369,6 +369,7 @@ namespace WebApplication2.Controllers
                 return false;
             }
 
+            deviceParentId = parentId;
             return true;
         }
 

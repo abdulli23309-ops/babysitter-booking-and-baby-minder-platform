@@ -257,6 +257,14 @@ namespace WebApplication2.Controllers
                 var finalSitters = _matchingService.SearchSitters(dto);
                 return Ok(finalSitters);
             }
+            catch (UnauthorizedAccessException ex)
+            {
+                return Content(HttpStatusCode.Forbidden, ex.Message);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
             catch (Exception ex)
             {
                 return BadRequest("Error: " + ex.Message);
@@ -295,6 +303,74 @@ namespace WebApplication2.Controllers
             catch (Exception ex)
             {
                 return BadRequest("Error: " + ex.Message);
+            }
+        }
+
+        [HttpGet]
+        [Route("recommendations")]
+        [SessionAuthorize(Roles = "Parent")]
+        public IHttpActionResult GetRecommendations([FromUri] RecommendationQueryDto query)
+        {
+            try
+            {
+                int parentId = ClaimsPrincipalHelper.GetUserId();
+                if (parentId <= 0)
+                    return Content(HttpStatusCode.Unauthorized, "Invalid session.");
+
+                var recommendations = _matchingService.GetRecommendations(parentId, query);
+                return Ok(recommendations);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error: " + ex.Message);
+            }
+        }
+
+        [HttpGet]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("babysitter/{sitterId:int}/child-eligibility")]
+        public IHttpActionResult GetChildEligibilityForSitter(int sitterId, string serviceDate = null)
+        {
+            if (sitterId <= 0)
+                return BadRequest("Babysitter ID must be a positive integer.");
+
+            int parentId = ClaimsPrincipalHelper.GetUserId();
+            if (parentId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            DateTime parsedDate = DateTime.Today;
+            if (!string.IsNullOrWhiteSpace(serviceDate))
+            {
+                if (!DateTime.TryParseExact(
+                    serviceDate.Trim(),
+                    "yyyy-MM-dd",
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None,
+                    out parsedDate))
+                {
+                    return BadRequest("Invalid serviceDate format. Expected yyyy-MM-dd.");
+                }
+            }
+
+            try
+            {
+                using (var db = new WebApplication2.Models.BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var results = ChildEligibilityHelper.EvaluateAccessibleChildrenForSitter(db, parentId, sitterId, parsedDate.Date);
+                    return Ok(results);
+                }
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Content(HttpStatusCode.NotFound, ex.Message);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
             }
         }
 

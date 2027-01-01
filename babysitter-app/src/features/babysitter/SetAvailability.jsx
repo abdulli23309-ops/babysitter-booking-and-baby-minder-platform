@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import BabysitterBottomNav from '../../components/layout/BabysitterBottomNav';
 import BackButton from '../../components/ui/BackButton';
 import GoogleMapRadiusPicker from '../../components/ui/GoogleMapRadiusPicker';
+import ChildEligibilityPreferencesCard from './ChildEligibilityPreferencesCard';
 import { API } from '../../services/api';
 import { useAuth } from '../auth/AuthContext';
 import { useToast } from '../../components/ui/ToastContext';
@@ -33,6 +34,15 @@ const TIME_SLOTS = [
   // Slot_ID 8 in the DB (identity) = 23:00 – 23:59 late-night slot
   { id: 8, label: '11:00 PM – 11:59 PM' },
 ];
+
+const formatTime12h = (hhmm) => {
+  const [hStr, mStr] = String(hhmm || '00:00').split(':');
+  const h = Number(hStr);
+  const m = mStr || '00';
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${String(h12).padStart(2, '0')}:${m} ${ampm}`;
+};
 
 const formatLocalDate = (date) => {
   const y = date.getFullYear();
@@ -108,6 +118,16 @@ export default function SetAvailability() {
 
   // Hourly Rate (PKR) state — hydrated from sitter profile, saved with availability
   const [hourlyRate, setHourlyRate] = useState('');
+  const [globalPaused, setGlobalPaused] = useState(false);
+  const [globalStatusBusy, setGlobalStatusBusy] = useState(false);
+
+  // Phase 5D (G5/G6): Individual calendar days off state
+  const [daysOff, setDaysOff] = useState([]);
+  const [daysOffLoading, setDaysOffLoading] = useState(false);
+  const [daysOffBusy, setDaysOffBusy] = useState(false);
+  const [selectedOffDate, setSelectedOffDate] = useState(() => formatLocalDate(new Date()));
+  const [offReason, setOffReason] = useState('');
+  const [daysOffError, setDaysOffError] = useState(null);
 
   // Set to true once the server's saved pin (Latitude/Longitude) has been
   // applied to the map. When true, the geolocation auto-detect effect must
@@ -136,14 +156,27 @@ export default function SetAvailability() {
     } catch {
       /* ignore */
     }
-    return 'DHA Phase 6, Lahore';
+    return '';
   });
 
   const [userLocation, setUserLocation] = useState(null);
-  const [geoStatus, setGeoStatus] = useState(() =>
-    typeof navigator !== 'undefined' && navigator?.geolocation ? 'pending' : 'unsupported'
-  );
+  const [geoStatus, setGeoStatus] = useState('idle');
   const [saving, setSaving] = useState(false);
+
+  // Unified Save Availability modal state (Weekly Recurring vs One-Time date(s))
+  const [saveModalStep, setSaveModalStep] = useState(null); // null | 'choose' | 'oneTimeDates'
+  const [modalSelectedDates, setModalSelectedDates] = useState([]);
+  const [modalCustomDateInput, setModalCustomDateInput] = useState(() => formatLocalDate(new Date()));
+  const [editingCustomIntervalId, setEditingCustomIntervalId] = useState(null);
+  const [modalError, setModalError] = useState('');
+
+  // Custom time-slot rows preserved only for hydrating/editing non-standard saved rules.
+  const [customSlotRows, setCustomSlotRows] = useState([]);
+
+  // Saved one-time custom-date availability intervals (independent from recurring rules)
+  const [customDates, setCustomDates] = useState([]);
+  const [customDatesLoading, setCustomDatesLoading] = useState(false);
+  const [showCustomDates, setShowCustomDates] = useState(true);
 
   // Map / location state (lat/lng and radius in km)
   // SSOT Rule: the backend (GetSitterAvailability) is the single source of truth.
@@ -151,6 +184,8 @@ export default function SetAvailability() {
   // server's hydrated pin/radius. The server always wins on mount.
   const [mapPosition, setMapPosition] = useState(null);
   const [mapRadiusKm, setMapRadiusKm] = useState(3); // hydrated from server on mount
+  const [savingWorkArea, setSavingWorkArea] = useState(false);
+  const [workAreaError, setWorkAreaError] = useState('');
 
   // Server-backed list of existing availability (refreshed via polling)
   const [existingAvailability, setExistingAvailability] = useState([]);
@@ -211,6 +246,9 @@ export default function SetAvailability() {
           } else if (profile.hourlyRate != null && Number(profile.hourlyRate) > 0) {
             setHourlyRate(String(profile.hourlyRate));
           }
+          if (profile.AvailabilityStatus) {
+            setGlobalPaused(String(profile.AvailabilityStatus).trim().toLowerCase() === 'paused');
+          }
           if (profile.SitterLockedUntil) {
             const until = new Date(profile.SitterLockedUntil);
             if (until > new Date()) {
@@ -226,6 +264,8 @@ export default function SetAvailability() {
 
   const handleRadiusChange = useCallback((km) => {
     setMapRadiusKm(km);
+    setWorkAreaError('');
+    if (hydratedFromServer.current) setGeoStatus('draft');
     try {
       localStorage.setItem('workAreaRadius', String(km));
     } catch {
@@ -233,9 +273,58 @@ export default function SetAvailability() {
     }
   }, []);
 
+  const handleSaveWorkArea = useCallback(async () => {
+    setWorkAreaError('');
+    if (!userId) {
+      toast.warning('Please sign in to save your work area and radius.');
+      return;
+    }
+    if (!mapPosition || mapPosition.lat == null || mapPosition.lng == null) {
+      const msg = 'Please select a work-area location on the map first.';
+      setWorkAreaError(msg);
+      toast.warning(msg);
+      return;
+    }
+    const numericRadius = Number(mapRadiusKm);
+    if (!Number.isFinite(numericRadius) || numericRadius <= 0 || numericRadius > 100) {
+      const msg = 'Service radius must be between 0.1 and 100 km.';
+      setWorkAreaError(msg);
+      toast.warning(msg);
+      return;
+    }
+
+    setSavingWorkArea(true);
+    try {
+      const saved = await API.saveSitterWorkArea({
+        City: preferredAreaText || selectedAreas[0] || null,
+        Latitude: Number(mapPosition.lat),
+        Longitude: Number(mapPosition.lng),
+        RadiusKm: numericRadius,
+      });
+      if (!saved || saved.HasWorkArea === false) {
+        throw new Error('Server did not confirm the saved work area.');
+      }
+      hydratedFromServer.current = true;
+      setMapPosition({ lat: saved.Latitude ?? saved.latitude, lng: saved.Longitude ?? saved.longitude });
+      setMapRadiusKm(saved.RadiusKm ?? saved.radiusKm ?? numericRadius);
+      if (saved.City || saved.city) {
+        setPreferredAreaText(saved.City || saved.city);
+      }
+      setGeoStatus('saved');
+      toast.success(`Work area saved (${saved.RadiusKm ?? numericRadius} km radius). Existing schedule and days off were unchanged.`);
+    } catch (err) {
+      const msg = err?.message || 'Could not save work area and radius.';
+      setWorkAreaError(msg);
+      toast.error(msg);
+    } finally {
+      setSavingWorkArea(false);
+    }
+  }, [userId, mapPosition, mapRadiusKm, preferredAreaText, selectedAreas, toast]);
+
   const handleLocationChange = useCallback((coords) => {
     setMapPosition(coords);
     setUserLocation(coords);
+    setGeoStatus('draft');
     try {
       localStorage.setItem('workAreaCoords', JSON.stringify(coords));
     } catch {
@@ -243,46 +332,40 @@ export default function SetAvailability() {
     }
   }, []);
 
-  // Geolocation detection effect
-  useEffect(() => {
-    // If the server already restored a saved pin, never auto-detect —
-    // it would overwrite the user's saved Latitude/Longitude.
-    if (hydratedFromServer.current) return;
-    // Do not auto-detect while the initial availability fetch is still in
-    // flight — the hydrate block may be about to apply a saved pin.
-    if (availabilityLoading) return;
-    if (typeof window === 'undefined' || !navigator?.geolocation) {
-      const t = setTimeout(() => setGeoStatus('unsupported'), 0);
-      return () => clearTimeout(t);
-    }
-    try {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          handleLocationChange({
-            lat: pos.coords.latitude,
-            lng: pos.coords.longitude,
-          });
-          setGeoStatus('success');
-        },
-        () => setGeoStatus('error'),
-        { enableHighAccuracy: false, timeout: 5000, maximumAge: 60000 }
-      );
-    } catch {
-      const t = setTimeout(() => setGeoStatus('unsupported'), 0);
-      return () => clearTimeout(t);
-    }
-    return undefined;
-  }, [handleLocationChange, availabilityLoading]);
+  // Auto-geolocation on mount has been intentionally removed so navigating back
+  // to Availability always preserves the sitter's persisted saved pin and
+  // address label. Live GPS only runs when the user explicitly clicks "Use my location".
 
   
 
   // Slot toggle handler
+  const resolveSlotTime = useCallback((slotKey) => {
+    if (SLOT_TIME_MAP[slotKey]) return SLOT_TIME_MAP[slotKey];
+    const s = String(slotKey || '');
+    if (s.startsWith('custom:')) {
+      const [start, end] = s.slice(7).split('-');
+      if (start && end) return { start, end };
+    }
+    return null;
+  }, []);
+
+  const handleRemoveCustomSlotRow = (rowId) => {
+    setCustomSlotRows((prev) => prev.filter((r) => r.id !== rowId));
+    setWeeklyGrid((prev) => {
+      const next = { ...prev };
+      Object.keys(next).forEach((d) => {
+        next[d] = (next[d] || []).filter((id) => id !== rowId);
+      });
+      return next;
+    });
+  };
+
   const toggleSlot = (dayKey, slotId) => {
     setWeeklyGrid((prev) => {
       const currentSlots = prev[dayKey] || [];
       const updated = currentSlots.includes(slotId)
         ? currentSlots.filter((id) => id !== slotId)
-        : [...currentSlots, slotId].sort((a, b) => a - b);
+        : [...currentSlots, slotId];
       return {
         ...prev,
         [dayKey]: updated,
@@ -421,43 +504,89 @@ export default function SetAvailability() {
     }
 
     setSaving(true);
-    let successCount = 0;
-    let errorCount = 0;
-    const primaryCity = preferredAreaText || selectedAreas[0] || 'Lahore';
-    const parsedRate = hourlyRate !== '' && !Number.isNaN(Number(hourlyRate)) ? Number(hourlyRate) : undefined;
+    const primaryCity = preferredAreaText || selectedAreas[0] || '';
+    const parsedRate = hourlyRate !== '' && !Number.isNaN(Number(hourlyRate)) ? Number(hourlyRate) : null;
 
-    for (const dayKey of Object.keys(weeklyGrid)) {
-      const slots = weeklyGrid[dayKey];
-      if (slots && slots.length > 0) {
-        const dates = getNext4WeekDates(dayKey);
-        for (const date of dates) {
-          try {
-            await API.saveAvailability({
-              BabySitter_ID: userId,
-              Date: date,
-              SlotIds: slots,
-              City: primaryCity,
-              Latitude: mapPosition?.lat ?? null,
-              Longitude: mapPosition?.lng ?? null,
-              RadiusKm: mapRadiusKm ?? 3,
-              HourlyRate: parsedRate,
-            });
-            successCount += 1;
-          } catch {
-            errorCount += 1;
+    try {
+      // Save weekly schedule strictly as SitterRecurringRule records (no 12-week
+      // concrete SitterAvailability expansion, leaving individual-date entries and
+      // days off untouched).
+      const existingRaw = await API.getRecurringRules();
+      const existingRules = Array.isArray(existingRaw) ? existingRaw : [];
+      const activeExisting = existingRules.filter((r) => r && r.IsActive !== false);
+
+      const desiredKeys = new Set();
+      const desiredEntries = [];
+      for (const dayKey of Object.keys(weeklyGrid)) {
+        const weekday = WEEKDAY_NAME_TO_NUMBER[dayKey];
+        if (weekday === undefined) continue;
+        const slots = weeklyGrid[dayKey] || [];
+        for (const slotId of slots) {
+          const times = resolveSlotTime(slotId);
+          if (!times) continue;
+          const key = `${weekday}|${times.start}|${times.end}`;
+          if (!desiredKeys.has(key)) {
+            desiredKeys.add(key);
+            desiredEntries.push({ weekday, start: times.start, end: times.end, key });
           }
         }
       }
-    }
 
-    setSaving(false);
+      const existingByKey = new Map();
+      for (const rule of activeExisting) {
+        const rStart = typeof rule.StartTime === 'string' ? rule.StartTime.slice(0, 5) : '';
+        const rEnd = typeof rule.EndTime === 'string' ? rule.EndTime.slice(0, 5) : '';
+        const key = `${rule.Weekday}|${rStart}|${rEnd}`;
+        if (!existingByKey.has(key)) existingByKey.set(key, rule);
+      }
 
-    if (errorCount === 0 && successCount > 0) {
-      toast.success(`Saved weekly availability across next 12 weeks (${successCount} date sessions configured)!`);
-    } else if (errorCount > 0) {
-      toast.info(`Saved ${successCount} date(s); ${errorCount} had errors.`);
-    } else {
-      toast.success('Availability preferences saved successfully!');
+      const toDelete = activeExisting.filter((rule) => {
+        const rStart = typeof rule.StartTime === 'string' ? rule.StartTime.slice(0, 5) : '';
+        const rEnd = typeof rule.EndTime === 'string' ? rule.EndTime.slice(0, 5) : '';
+        const key = `${rule.Weekday}|${rStart}|${rEnd}`;
+        return !desiredKeys.has(key);
+      });
+
+      const toCreate = desiredEntries.filter((entry) => !existingByKey.has(entry.key));
+      const todayIso = formatLocalDate(new Date());
+      const effectiveEnd = '9999-12-31';
+
+      let createdCount = 0;
+      let removedCount = 0;
+      for (const rule of toDelete) {
+        await API.deleteRecurringRule(rule.RuleId ?? rule.Rule_ID);
+        removedCount += 1;
+      }
+      for (const entry of toCreate) {
+        await API.createRecurringRule({
+          SitterId: userId,
+          Weekday: entry.weekday,
+          StartTime: entry.start,
+          EndTime: entry.end,
+          EffectiveStart: todayIso,
+          EffectiveEnd: effectiveEnd,
+          City: primaryCity || null,
+          Latitude: mapPosition?.lat ?? null,
+          Longitude: mapPosition?.lng ?? null,
+          RadiusKm: mapRadiusKm ?? 3,
+          HourlyRate: parsedRate,
+        });
+        createdCount += 1;
+      }
+
+      if (mapPosition?.lat != null && mapPosition?.lng != null) {
+        setGeoStatus('saved');
+      }
+      availabilityRequestGen.current += 1;
+      await hydrateAvailabilityState(availabilityRequestGen.current);
+
+      toast.success(
+        `Weekly recurring schedule saved (${desiredEntries.length} active rule${desiredEntries.length === 1 ? '' : 's'}; +${createdCount}, -${removedCount}). Individual dates and days off were unchanged.`
+      );
+    } catch (err) {
+      toast.error(err?.message || 'Could not save weekly recurring schedule.');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -543,10 +672,34 @@ export default function SetAvailability() {
     setAvailabilityLoading(true);
     setRecurringRulesLoading(true);
     try {
-      const [rawAvail, rawRules] = await Promise.all([
+      const [rawAvail, rawRules, rawWorkArea] = await Promise.all([
         API.getSitterAvailability(userId).catch(() => null),
         API.getRecurringRules().catch(() => null),
+        API.getSitterWorkArea().catch(() => null),
       ]);
+
+      const authoritativeHasWorkArea = Boolean(
+        rawWorkArea &&
+        (rawWorkArea.HasWorkArea || rawWorkArea.hasWorkArea) &&
+        (rawWorkArea.Latitude ?? rawWorkArea.latitude) != null &&
+        (rawWorkArea.Longitude ?? rawWorkArea.longitude) != null &&
+        (rawWorkArea.RadiusKm ?? rawWorkArea.radiusKm) != null
+      );
+
+      if (authoritativeHasWorkArea) {
+        const waLat = rawWorkArea.Latitude ?? rawWorkArea.latitude;
+        const waLng = rawWorkArea.Longitude ?? rawWorkArea.longitude;
+        const waRad = rawWorkArea.RadiusKm ?? rawWorkArea.radiusKm;
+        const waCity = rawWorkArea.City ?? rawWorkArea.city;
+        hydratedFromServer.current = true;
+        setMapPosition({ lat: waLat, lng: waLng });
+        setMapRadiusKm(waRad);
+        if (waCity && typeof setPreferredAreaText === 'function') {
+          setPreferredAreaText(waCity);
+          setSelectedAreas([waCity]);
+        }
+        setGeoStatus('saved');
+      }
 
       // Only apply state if this request's generation is current.
       if (gen !== undefined && gen !== availabilityRequestGen.current) {
@@ -631,12 +784,15 @@ export default function SetAvailability() {
           }
         }
 
-        // Restore map marker + radius if persisted coordinates exist (do not fabricate if null)
-        const latestWithCoords = [...activeRules].reverse().find((r) => r.Latitude != null && r.Longitude != null);
-        if (latestWithCoords) {
-          hydratedFromServer.current = true;
-          setMapPosition({ lat: latestWithCoords.Latitude, lng: latestWithCoords.Longitude });
-          setMapRadiusKm(latestWithCoords.RadiusKm ?? 3);
+        // Restore map marker + radius from rules only if no authoritative work area exists
+        if (!authoritativeHasWorkArea) {
+          const latestWithCoords = [...activeRules].reverse().find((r) => r.Latitude != null && r.Longitude != null);
+          if (latestWithCoords) {
+            hydratedFromServer.current = true;
+            setMapPosition({ lat: latestWithCoords.Latitude, lng: latestWithCoords.Longitude });
+            setMapRadiusKm(latestWithCoords.RadiusKm ?? 3);
+            setGeoStatus('saved');
+          }
         }
 
         // Restore hourly rate
@@ -656,10 +812,11 @@ export default function SetAvailability() {
           r.RadiusKm === latest.RadiusKm
         );
 
-        if (latest.Latitude != null && latest.Longitude != null) {
+        if (!authoritativeHasWorkArea && latest.Latitude != null && latest.Longitude != null) {
           hydratedFromServer.current = true;
           setMapPosition({ lat: latest.Latitude, lng: latest.Longitude });
           setMapRadiusKm(latest.RadiusKm ?? 3);
+          setGeoStatus('saved');
         }
         if (latest.HourlyRate != null && latest.HourlyRate !== '') {
           setHourlyRate(String(latest.HourlyRate));
@@ -684,13 +841,13 @@ export default function SetAvailability() {
           setPreferredAreaText(latest.City);
         }
       } else {
-        // Priority 3: Neither exists -> clean empty state
+        // Priority 3: Neither exists -> clear grid selection only.
+        // Preserve independently loaded mapPosition, mapRadiusKm, address, rate,
+        // and child preferences so clearing/having no schedule never wipes work-area state.
         setWeeklyGrid({
           Monday: [], Tuesday: [], Wednesday: [], Thursday: [],
           Friday: [], Saturday: [], Sunday: []
         });
-        setMapPosition(null);
-        setMapRadiusKm(3);
       }
 
       hydratedRef.current = true;
@@ -701,141 +858,6 @@ export default function SetAvailability() {
       setRecurringRulesLoading(false);
     }
   }, [userId]);
-
-  const saveRecurringRules = async () => {
-    if (!userId) return;
-    const hasSlots = Object.values(weeklyGrid).some((arr) => arr && arr.length > 0);
-    if (!hasSlots) {
-      toast.warning('Please select at least one time slot in the weekly schedule.');
-      return;
-    }
-
-    const primaryCity = preferredAreaText || selectedAreas[0] || 'Lahore';
-    const parsedRate = hourlyRate !== '' && !Number.isNaN(Number(hourlyRate)) ? Number(hourlyRate) : undefined;
-    const now = new Date();
-    const effectiveStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const effectiveEnd = '9999-12-31'; // Indefinite weekly recurring rule until changed/deactivated
-
-    const ruleDtos = [];
-    for (const dayKey of Object.keys(weeklyGrid)) {
-      const slots = weeklyGrid[dayKey];
-      if (!slots || slots.length === 0) continue;
-
-      const weekday = WEEKDAY_NAME_TO_NUMBER[dayKey];
-      if (weekday === undefined) continue;
-
-      for (const slotId of slots) {
-        const time = SLOT_TIME_MAP[slotId];
-        if (!time) continue;
-        ruleDtos.push({
-          SitterId: userId,
-          Weekday: weekday,
-          StartTime: time.start,
-          EndTime: time.end,
-          EffectiveStart: effectiveStart,
-          EffectiveEnd: effectiveEnd,
-          City: primaryCity,
-          Latitude: mapPosition?.lat ?? null,
-          Longitude: mapPosition?.lng ?? null,
-          RadiusKm: mapRadiusKm ?? 3,
-          HourlyRate: parsedRate,
-          IsActive: true,
-        });
-      }
-    }
-
-    if (ruleDtos.length === 0) {
-      toast.warning('No valid recurring rules to save.');
-      return;
-    }
-
-    setRecurringRulesLoading(true);
-    let existingList = [];
-    try {
-      const rules = await API.getRecurringRules();
-      existingList = Array.isArray(rules) ? rules : [];
-      setRecurringRules(existingList);
-    } catch (err) {
-      if (err?.message && err.message.includes('disabled')) {
-        toast.info('Recurring rules are not enabled on this server yet.');
-        setRecurringRulesLoading(false);
-        return;
-      }
-      // If fetching fails for other reasons, proceed with empty existingList
-    }
-
-    // Helper to check if a requested rule already exists among active rules
-    const isExactExistingMatch = (dto, existing) => {
-      return existing.some((r) => {
-        if (!r.IsActive) return false;
-        if (Number(r.Weekday) !== Number(dto.Weekday)) return false;
-        const rStart = typeof r.StartTime === 'string' ? r.StartTime.slice(0, 5) : '';
-        const rEnd = typeof r.EndTime === 'string' ? r.EndTime.slice(0, 5) : '';
-        const dStart = typeof dto.StartTime === 'string' ? dto.StartTime.slice(0, 5) : '';
-        const dEnd = typeof dto.EndTime === 'string' ? dto.EndTime.slice(0, 5) : '';
-        return rStart === dStart && rEnd === dEnd;
-      });
-    };
-
-    const toCreate = [];
-    let skippedCount = 0;
-
-    for (const dto of ruleDtos) {
-      if (isExactExistingMatch(dto, existingList)) {
-        skippedCount += 1;
-      } else {
-        toCreate.push(dto);
-      }
-    }
-
-    if (toCreate.length === 0) {
-      toast.info(`All ${skippedCount} selected weekly schedule rule(s) already exist.`);
-      setRecurringRulesLoading(false);
-      return;
-    }
-
-    let successCount = 0;
-    let errorCount = 0;
-    const errorDetails = [];
-
-    for (const dto of toCreate) {
-      try {
-        await API.createRecurringRule(dto);
-        successCount += 1;
-      } catch (err) {
-        errorCount += 1;
-        const errMsg = err?.message || 'unknown error';
-        if (errMsg.includes('disabled')) {
-          toast.info('Recurring rules are not enabled on this server yet.');
-          break;
-        }
-        errorDetails.push(`${WEEKDAY_NUMBER_TO_NAME[dto.Weekday]} ${dto.StartTime}–${dto.EndTime}: ${errMsg}`);
-      }
-    }
-
-    try {
-      await fetchRecurringRules();
-    } catch {
-      /* ignore */
-    }
-    setRecurringRulesLoading(false);
-
-    if (errorCount === 0 && successCount > 0) {
-      if (skippedCount > 0) {
-        toast.success(`Saved ${successCount} new weekly rule(s); ${skippedCount} already existed and were kept.`);
-      } else {
-        toast.success(`Saved all ${successCount} weekly recurring rule(s). Active until you change or deactivate them.`);
-      }
-    } else if (successCount > 0 && errorCount > 0) {
-      toast.warning(
-        `Saved ${successCount} rule(s); ${errorCount} failed${skippedCount > 0 ? `, ${skippedCount} already existed` : ''}.`
-      );
-    } else if (errorCount > 0 && successCount === 0) {
-      toast.error(
-        `Could not save recurring rules (${errorCount} failed${skippedCount > 0 ? `, ${skippedCount} already existed` : ''}).`
-      );
-    }
-  };
 
   const toggleRecurringRuleActive = async (rule) => {
     if (!userId || !rule?.RuleId) return;
@@ -867,6 +889,56 @@ export default function SetAvailability() {
 
 
 
+  const fetchCustomDates = useCallback(async () => {
+    if (!userId) return;
+    setCustomDatesLoading(true);
+    try {
+      const res = await API.getCustomDateIntervals();
+      const items = Array.isArray(res?.intervals) ? res.intervals : (Array.isArray(res) ? res : []);
+      setCustomDates(items);
+    } catch {
+      setCustomDates([]);
+    } finally {
+      setCustomDatesLoading(false);
+    }
+  }, [userId]);
+
+  const deleteCustomDate = async (intervalId) => {
+    if (!userId || !intervalId) return;
+    if (!window.confirm('Delete this one-time availability entry? Your weekly schedule will remain unchanged.')) return;
+    try {
+      await API.deleteCustomDateInterval(intervalId);
+      toast.success('One-time availability deleted. Weekly schedule unchanged.');
+      await fetchCustomDates();
+    } catch (err) {
+      toast.error(err?.message || 'Could not delete one-time availability.');
+    }
+  };
+
+  const openEditCustomDate = (item) => {
+    const start = String(item.StartTime).slice(0, 5);
+    const end = String(item.EndTime).slice(0, 5);
+    const matchStd = Object.entries(SLOT_TIME_MAP).find(([, t]) => t.start === start && t.end === end);
+    const slotKey = matchStd ? Number(matchStd[0]) : `custom:${start}-${end}`;
+    if (!matchStd) {
+      setCustomSlotRows((prev) =>
+        prev.some((r) => r.id === slotKey)
+          ? prev
+          : [...prev, { id: slotKey, start, end, label: `${formatTime12h(start)} – ${formatTime12h(end)}`, isCustom: true }]
+      );
+    }
+    const wd = weekdayKeyFromISO(item.AvailableDate) || 'Monday';
+    setWeeklyGrid((prev) => {
+      const cur = Array.isArray(prev[wd]) ? prev[wd] : [];
+      return cur.includes(slotKey) ? prev : { ...prev, [wd]: [...cur, slotKey] };
+    });
+    setEditingCustomIntervalId(item.IntervalId);
+    setModalSelectedDates([item.AvailableDate]);
+    setModalCustomDateInput(item.AvailableDate);
+    setModalError('');
+    setSaveModalStep('oneTimeDates');
+  };
+
   // ---- Recurring weekly availability rules (hydration on mount) ----
 
   useEffect(() => {
@@ -877,7 +949,19 @@ export default function SetAvailability() {
     let cancelled = false;
 
     const run = async () => {
-      if (!cancelled) await hydrateAvailabilityState();
+      if (!cancelled) {
+        await hydrateAvailabilityState();
+        await fetchCustomDates();
+        setDaysOffLoading(true);
+        try {
+          const res = await API.getSitterDaysOff();
+          if (!cancelled) setDaysOff(Array.isArray(res?.daysOff) ? res.daysOff : []);
+        } catch {
+          if (!cancelled) setDaysOff([]);
+        } finally {
+          if (!cancelled) setDaysOffLoading(false);
+        }
+      }
     };
     run();
 
@@ -905,7 +989,7 @@ export default function SetAvailability() {
       cancelled = true;
       clearInterval(intervalId);
     };
-  }, [userId, hydrateAvailabilityState, fetchAvailability]);
+  }, [userId, hydrateAvailabilityState, fetchAvailability, fetchCustomDates]);
 
   const hasAnyAvailability = existingAvailability.length > 0 || recurringRules.length > 0;
   const availabilitySummary = hasAnyAvailability
@@ -927,6 +1011,222 @@ export default function SetAvailability() {
         Choose the days and times you're regularly available to babysit. Parents can find you
         when searching for care on those days.
       </p>
+
+      {/* Workstream B: Global Availability Pause / Resume */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '12px',
+          background: globalPaused ? 'rgba(239, 68, 68, 0.08)' : 'rgba(34, 197, 94, 0.08)',
+          border: `1px solid ${globalPaused ? 'rgba(220, 38, 38, 0.3)' : 'rgba(34, 197, 94, 0.3)'}`,
+          borderRadius: '14px',
+          padding: '12px 14px',
+          marginBottom: '12px',
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: '13px', fontWeight: 700, color: globalPaused ? '#b91c1c' : '#15803d' }}>
+            {globalPaused ? 'Availability Paused' : 'Accepting New Bookings'}
+          </div>
+          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary, #4b5563)' }}>
+            {globalPaused
+              ? 'Hidden from new search/bookings. Existing bookings and saved rules are preserved.'
+              : 'Pause anytime without losing your saved schedule or existing bookings.'}
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={globalStatusBusy}
+          onClick={async () => {
+            if (globalStatusBusy) return;
+            setGlobalStatusBusy(true);
+            try {
+              const res = globalPaused
+                ? await API.resumeSitterAvailability()
+                : await API.pauseSitterAvailability();
+              setGlobalPaused(Boolean(res?.isPaused));
+              toast?.showToast?.(res?.message || (globalPaused ? 'Availability resumed.' : 'Availability paused.'), 'success');
+            } catch (err) {
+              toast?.showToast?.(err?.message || 'Could not update availability status.', 'error');
+            } finally {
+              setGlobalStatusBusy(false);
+            }
+          }}
+          style={{
+            flexShrink: 0,
+            padding: '8px 14px',
+            borderRadius: '10px',
+            border: 'none',
+            fontWeight: 700,
+            fontSize: '12px',
+            cursor: globalStatusBusy ? 'not-allowed' : 'pointer',
+            background: globalPaused ? '#16a34a' : '#dc2626',
+            color: '#fff',
+          }}
+        >
+          {globalStatusBusy ? 'Updating...' : (globalPaused ? 'Resume' : 'Pause All')}
+        </button>
+      </div>
+
+      {/* Phase 5D (G5/G6): Individual Calendar Days Off */}
+      <div
+        data-testid="sitter-days-off-card"
+        style={{
+          background: 'var(--color-surface, #fff)',
+          border: '1px solid var(--color-surface-sunken, #e5e7eb)',
+          borderRadius: '14px',
+          padding: '12px 14px',
+          marginBottom: '12px',
+          boxShadow: '0 2px 8px rgb(var(--ink-rgb) / 0.04)',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+          <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--color-text, #111827)' }}>
+            Individual Calendar Days Off
+          </div>
+          <span style={{ fontSize: '11px', color: 'var(--color-text-secondary, #6b7280)' }}>
+            {daysOffLoading ? 'Loading...' : `${daysOff.length} day(s) off`}
+          </span>
+        </div>
+        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary, #4b5563)', marginBottom: '10px' }}>
+          Mark specific dates off without changing your weekly schedule or global pause. Your normal availability returns automatically after each day off.
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', marginBottom: '8px' }}>
+          <input
+            type="date"
+            aria-label="Select day off date"
+            min={formatLocalDate(new Date())}
+            value={selectedOffDate}
+            onChange={(e) => {
+              setSelectedOffDate(e.target.value);
+              setDaysOffError(null);
+            }}
+            style={{
+              padding: '7px 10px',
+              borderRadius: '10px',
+              border: '1px solid var(--color-border-subtle, #d1d5db)',
+              fontSize: '12px',
+            }}
+          />
+          <input
+            type="text"
+            placeholder="Optional note (e.g. Family event)"
+            maxLength={120}
+            value={offReason}
+            onChange={(e) => setOffReason(e.target.value)}
+            style={{
+              flex: 1,
+              minWidth: '140px',
+              padding: '7px 10px',
+              borderRadius: '10px',
+              border: '1px solid var(--color-border-subtle, #d1d5db)',
+              fontSize: '12px',
+            }}
+          />
+          <button
+            type="button"
+            disabled={daysOffBusy || !selectedOffDate}
+            onClick={async () => {
+              if (daysOffBusy || !selectedOffDate) return;
+              setDaysOffBusy(true);
+              setDaysOffError(null);
+              try {
+                const res = await API.addSitterDayOff(selectedOffDate, offReason.trim() || null);
+                const refreshed = await API.getSitterDaysOff();
+                setDaysOff(Array.isArray(refreshed?.daysOff) ? refreshed.daysOff : []);
+                setOffReason('');
+                toast.success(res?.message || `Marked ${selectedOffDate} as a day off.`);
+              } catch (err) {
+                const msg = err?.message || 'Could not mark day off.';
+                setDaysOffError(msg);
+                toast.error(msg);
+              } finally {
+                setDaysOffBusy(false);
+              }
+            }}
+            style={{
+              padding: '8px 12px',
+              borderRadius: '10px',
+              border: 'none',
+              background: '#f59e0b',
+              color: '#fff',
+              fontWeight: 700,
+              fontSize: '12px',
+              cursor: daysOffBusy || !selectedOffDate ? 'not-allowed' : 'pointer',
+            }}
+          >
+            {daysOffBusy ? 'Saving...' : 'Mark Day Off'}
+          </button>
+        </div>
+        {daysOffError && (
+          <div role="alert" style={{ fontSize: '12px', color: '#b91c1c', marginBottom: '8px' }}>
+            {daysOffError}
+          </div>
+        )}
+        {daysOff.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+            {daysOff.map((d) => (
+              <span
+                key={d.OffDate}
+                data-testid={`day-off-pill-${d.OffDate}`}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  padding: '4px 10px',
+                  borderRadius: '999px',
+                  background: '#fef3c7',
+                  border: '1px solid #fcd34d',
+                  color: '#92400e',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                }}
+              >
+                <span>
+                  {d.OffDate}
+                  {d.Reason ? ` (${d.Reason})` : ''}
+                </span>
+                <button
+                  type="button"
+                  disabled={daysOffBusy}
+                  aria-label={`Remove day off ${d.OffDate}`}
+                  onClick={async () => {
+                    if (daysOffBusy) return;
+                    setDaysOffBusy(true);
+                    setDaysOffError(null);
+                    try {
+                      const res = await API.removeSitterDayOff(d.OffDate);
+                      const refreshed = await API.getSitterDaysOff();
+                      setDaysOff(Array.isArray(refreshed?.daysOff) ? refreshed.daysOff : []);
+                      toast.success(res?.message || `Removed day off ${d.OffDate}.`);
+                    } catch (err) {
+                      const msg = err?.message || 'Could not remove day off.';
+                      setDaysOffError(msg);
+                      toast.error(msg);
+                    } finally {
+                      setDaysOffBusy(false);
+                    }
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    color: '#92400e',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    padding: '0 2px',
+                    fontSize: '13px',
+                    lineHeight: 1,
+                  }}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* Existing availability summary (refreshed every 5s) */}
       <div
@@ -1016,11 +1316,22 @@ export default function SetAvailability() {
               </div>
             ))}
 
-            {/* 7 Slot Rows */}
-            {TIME_SLOTS.map((slot) => (
+            {/* Standard + Custom Slot Rows (single unified time selector) */}
+            {[...TIME_SLOTS, ...customSlotRows].map((slot) => (
               <React.Fragment key={slot.id}>
-                <div className={`${styles.timeLabelCell} ${styles.stickyCol}`}>
-                  {slot.label}
+                <div className={`${styles.timeLabelCell} ${styles.stickyCol}`} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px' }}>
+                  <span>{slot.label}</span>
+                  {slot.isCustom && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveCustomSlotRow(slot.id)}
+                      style={{ background: 'none', border: 'none', color: 'var(--color-danger)', fontWeight: 700, cursor: 'pointer', padding: '0 2px', fontSize: '13px' }}
+                      aria-label={`Remove ${slot.label}`}
+                      title="Remove custom row"
+                    >
+                      ×
+                    </button>
+                  )}
                 </div>
                 {DAYS_OF_WEEK.map((day) => {
                   const isSelected = Boolean(weeklyGrid[day.key]?.includes(slot.id));
@@ -1097,7 +1408,7 @@ export default function SetAvailability() {
             aria-label="Selected Work Area"
           />
           <span className={styles.smartAreaBadge}>
-            {geoStatus === 'success' ? 'Live Pin' : 'Manual Pin'}
+            {geoStatus === 'saved' ? 'Saved Pin' : geoStatus === 'draft' ? 'Unsaved Pin' : 'Manual Pin'}
           </span>
         </div>
 
@@ -1111,6 +1422,32 @@ export default function SetAvailability() {
             onAreaDetected={handleAreaDetected}
           />
         </div>
+        {workAreaError && (
+          <p role="alert" style={{ margin: '8px 0 0', fontSize: '12px', fontWeight: 600, color: '#b91c1c' }}>
+            {workAreaError}
+          </p>
+        )}
+        <button
+          type="button"
+          onClick={handleSaveWorkArea}
+          disabled={savingWorkArea || !userId}
+          data-testid="save-work-area-btn"
+          style={{
+            marginTop: '10px',
+            width: '100%',
+            padding: '11px 16px',
+            borderRadius: '999px',
+            border: 'none',
+            background: 'var(--color-primary)',
+            color: 'var(--color-text-inverse)',
+            fontSize: '14px',
+            fontWeight: 700,
+            cursor: savingWorkArea ? 'not-allowed' : 'pointer',
+            opacity: savingWorkArea ? 0.7 : 1,
+          }}
+        >
+          {savingWorkArea ? 'Saving Work Area...' : `Save Work Area & Radius (${mapRadiusKm} km)`}
+        </button>
       </section>
 
       {/* Rate Per Hour Section */}
@@ -1135,25 +1472,25 @@ export default function SetAvailability() {
         </div>
       </section>
 
-      {/* Save Availability Button */}
+      {/* Single Save Availability Button — opens unified choice modal */}
       <button
         type="button"
         className={styles.saveBtn}
-        onClick={handleSave}
+        onClick={() => {
+          const hasAnySlot = Object.values(weeklyGrid).some((arr) => arr && arr.length > 0);
+          if (!hasAnySlot) {
+            toast.warning('Please select at least one time slot on the Weekly Schedule grid first.');
+            return;
+          }
+          setEditingCustomIntervalId(null);
+          setModalSelectedDates([]);
+          setModalCustomDateInput(formatLocalDate(new Date()));
+          setModalError('');
+          setSaveModalStep('choose');
+        }}
         disabled={saving || !!lockoutUntil}
       >
         {saving ? 'Saving...' : lockoutUntil ? 'Locked — resume later' : 'Save Availability'}
-      </button>
-
-      {/* Save Weekly Availability button — durable weekly rule (requires EnableRecurringRules=true on backend) */}
-      <button
-        type="button"
-        className={styles.saveBtn}
-        onClick={saveRecurringRules}
-        disabled={saving || recurringRulesLoading || !!lockoutUntil}
-        style={{ marginLeft: '8px', background: 'var(--color-secondary)' }}
-      >
-        {recurringRulesLoading ? 'Saving Weekly Availability...' : 'Save Weekly Availability'}
       </button>
 
       {/* Recurring rules section (collapsed by default) */}
@@ -1166,7 +1503,7 @@ export default function SetAvailability() {
             fontWeight: 600, fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px',
           }}
         >
-          {showRecurringRules ? '▲' : '▾'} My Weekly Schedule ({recurringRules.length})
+          {showRecurringRules ? '▲' : '▾'} My Weekly Schedule ({recurringRulesLoading ? '…' : recurringRules.length})
         </button>
 
         {showRecurringRules && (
@@ -1224,6 +1561,84 @@ export default function SetAvailability() {
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Saved One-Time Availability section (independent & additive with weekly schedule) */}
+      <div style={{ marginTop: '14px', borderTop: '1px solid var(--color-border)', paddingTop: '12px' }}>
+        <button
+          type="button"
+          onClick={() => setShowCustomDates(!showCustomDates)}
+          style={{
+            background: 'none', border: 'none', color: 'var(--color-primary)',
+            fontWeight: 600, fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px',
+          }}
+        >
+          {showCustomDates ? '▲' : '▾'} Saved One-Time Availability ({customDates.length})
+        </button>
+
+        {showCustomDates && (
+          <div style={{ marginTop: '10px', padding: '12px', background: 'var(--color-surface-muted)', borderRadius: '8px' }}>
+            {customDatesLoading && (
+              <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: 0 }}>
+                Loading one-time availability...
+              </p>
+            )}
+            {!customDatesLoading && customDates.length === 0 && (
+              <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>
+                No one-time dates saved. Use Save Availability → One-Time Availability to add extra hours on specific dates.
+              </p>
+            )}
+            {!customDatesLoading && customDates.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: '0 0 4px 0' }}>
+                  Combined additively with your weekly schedule on each date (overridden only by Pause or Days Off):
+                </p>
+                {customDates.map((item) => {
+                  const weekdayName = weekdayKeyFromISO(item.AvailableDate) || '';
+                  return (
+                    <div
+                      key={item.IntervalId}
+                      style={{
+                        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
+                        padding: '8px 10px', background: 'var(--color-surface)', borderRadius: '6px',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <span style={{ color: 'var(--color-text)' }}>
+                        <strong>{weekdayName} {item.AvailableDate}</strong>
+                        {' • '}
+                        {String(item.StartTime).slice(0, 5)}–{String(item.EndTime).slice(0, 5)}
+                        {item.City ? ` • ${item.City}` : ''}
+                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          onClick={() => openEditCustomDate(item)}
+                          style={{
+                            background: 'none', border: '1px solid var(--color-border)', borderRadius: '4px',
+                            color: 'var(--color-primary)', fontSize: '11px', cursor: 'pointer', padding: '3px 8px', fontWeight: 600,
+                          }}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteCustomDate(item.IntervalId)}
+                          style={{
+                            background: 'none', border: 'none', color: 'var(--color-danger)',
+                            fontSize: '12px', cursor: 'pointer', padding: '4px',
+                          }}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1312,6 +1727,366 @@ export default function SetAvailability() {
                 Continue
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      <ChildEligibilityPreferencesCard sitterId={userId} />
+
+      {/* Unified Save Availability Choice Modal (Weekly Recurring vs One-Time Date(s)) */}
+      {saveModalStep && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="save-availability-modal"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgb(var(--shadow-ink-rgb) / 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 10000,
+            padding: '16px',
+          }}
+        >
+          <div
+            style={{
+              background: 'var(--color-surface)',
+              borderRadius: '18px',
+              padding: '20px',
+              width: '100%',
+              maxWidth: '380px',
+              maxHeight: '88vh',
+              overflowY: 'auto',
+              boxShadow: '0 16px 48px rgb(var(--shadow-ink-rgb) / 0.25)',
+            }}
+          >
+            {saveModalStep === 'choose' ? (
+              <>
+                <h3 style={{ margin: '0 0 8px', fontSize: '16px', fontWeight: 700, color: 'var(--color-text)' }}>
+                  How would you like to save your selected availability?
+                </h3>
+                <p style={{ margin: '0 0 16px', fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
+                  Choose whether your checked grid slots repeat every week or apply only to specific upcoming dates.
+                </p>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={async () => {
+                      const hasAnySlot = Object.values(weeklyGrid).some((arr) => arr && arr.length > 0);
+                      if (!hasAnySlot) {
+                        toast.warning('Please select at least one time slot on the grid for Weekly Recurring Availability.');
+                        return;
+                      }
+                      setSaveModalStep(null);
+                      await handleSave();
+                    }}
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: '12px',
+                      border: 'none',
+                      background: 'var(--color-primary)',
+                      color: 'var(--color-text-inverse)',
+                      fontSize: '14px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    1. Weekly Recurring Availability
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => {
+                      setEditingCustomIntervalId(null);
+                      setModalError('');
+                      setSaveModalStep('oneTimeDates');
+                    }}
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: '12px',
+                      border: '1.5px solid var(--color-primary)',
+                      background: 'var(--color-surface)',
+                      color: 'var(--color-primary)',
+                      fontSize: '14px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    2. One-Time Availability
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSaveModalStep(null)}
+                    style={{
+                      padding: '10px 14px',
+                      borderRadius: '12px',
+                      border: '1px solid var(--color-border-subtle)',
+                      background: 'var(--color-surface-muted)',
+                      color: 'var(--color-text-secondary)',
+                      fontSize: '13px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <h3 style={{ margin: '0 0 10px', fontSize: '15px', fontWeight: 700, color: 'var(--color-text)' }}>
+                  Which date(s) would you like to save these selected time slots for?
+                </h3>
+
+                {/* Quick weekday pills (resolves next upcoming date for each weekday) */}
+                {!editingCustomIntervalId && (
+                  <div style={{ marginBottom: '10px' }}>
+                    <div style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-text-secondary)', marginBottom: '4px' }}>
+                      Quick-add next upcoming weekday:
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                      {DAYS_OF_WEEK.map((d) => {
+                        const targetDow = WEEKDAY_NAME_TO_NUMBER[d.key];
+                        const targetDate = new Date();
+                        targetDate.setHours(0, 0, 0, 0);
+                        const delta = (targetDow - targetDate.getDay() + 7) % 7;
+                        targetDate.setDate(targetDate.getDate() + delta);
+                        const iso = formatLocalDate(targetDate);
+                        const shortDate = targetDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+                        return (
+                          <button
+                            key={d.key}
+                            type="button"
+                            onClick={() => {
+                              setModalError('');
+                              setModalSelectedDates((prev) =>
+                                prev.includes(iso) ? prev : [...prev, iso].sort()
+                              );
+                            }}
+                            style={{
+                              padding: '4px 8px',
+                              borderRadius: '999px',
+                              border: '1px solid var(--color-border-subtle)',
+                              background: 'var(--color-surface-muted)',
+                              color: 'var(--color-text)',
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {d.label} ({shortDate})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Calendar date picker (no 14-day limit) */}
+                <div style={{ display: 'flex', gap: '6px', marginBottom: '8px' }}>
+                  <input
+                    type="date"
+                    min={formatLocalDate(new Date())}
+                    value={modalCustomDateInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setModalCustomDateInput(val);
+                      if (editingCustomIntervalId && val) {
+                        setModalSelectedDates([val]);
+                      }
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '7px 10px',
+                      borderRadius: '8px',
+                      border: '1px solid var(--color-border-subtle)',
+                      fontSize: '13px',
+                    }}
+                  />
+                  {!editingCustomIntervalId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const val = modalCustomDateInput;
+                        const todayIso = formatLocalDate(new Date());
+                        if (!val) return;
+                        if (val < todayIso) {
+                          setModalError('Cannot select a past date.');
+                          return;
+                        }
+                        setModalError('');
+                        setModalSelectedDates((prev) =>
+                          prev.includes(val) ? prev : [...prev, val].sort()
+                        );
+                      }}
+                      style={{
+                        padding: '7px 12px',
+                        borderRadius: '8px',
+                        border: 'none',
+                        background: 'var(--color-primary)',
+                        color: 'var(--color-text-inverse)',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      + Date
+                    </button>
+                  )}
+                </div>
+
+                {/* Selected dates list */}
+                {modalSelectedDates.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '12px' }}>
+                    {modalSelectedDates.map((iso) => (
+                      <span
+                        key={iso}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          padding: '4px 8px',
+                          borderRadius: '999px',
+                          background: 'var(--color-primary-tint)',
+                          border: '1px solid var(--color-primary)',
+                          fontSize: '11px',
+                          fontWeight: 700,
+                        }}
+                      >
+                        {weekdayKeyFromISO(iso)} {iso}
+                        {!editingCustomIntervalId && (
+                          <button
+                            type="button"
+                            onClick={() => setModalSelectedDates((prev) => prev.filter((x) => x !== iso))}
+                            style={{
+                              background: 'none',
+                              border: 'none',
+                              padding: 0,
+                              cursor: 'pointer',
+                              fontWeight: 700,
+                              color: 'var(--color-text)',
+                            }}
+                            aria-label={`Remove ${iso}`}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {modalError && (
+                  <div role="alert" style={{ fontSize: '12px', fontWeight: 600, color: '#b91c1c', marginBottom: '8px' }}>
+                    {modalError}
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => {
+                      setEditingCustomIntervalId(null);
+                      setSaveModalStep(null);
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '10px',
+                      borderRadius: '999px',
+                      border: '1px solid var(--color-border-subtle)',
+                      background: 'var(--color-surface-muted)',
+                      color: 'var(--color-text-secondary)',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={async () => {
+                      const todayIso = formatLocalDate(new Date());
+                      if (modalSelectedDates.length === 0) {
+                        setModalError('Please add at least one date.');
+                        return;
+                      }
+                      if (modalSelectedDates.some((iso) => iso < todayIso)) {
+                        setModalError('Past dates cannot be saved for one-time availability.');
+                        return;
+                      }
+                      const primaryCity = preferredAreaText || selectedAreas[0] || '';
+                      const parsedRate = hourlyRate !== '' && !Number.isNaN(Number(hourlyRate)) ? Number(hourlyRate) : null;
+                      // Per-weekday scoping: each selected date reads ONLY its own weekday column
+                      // from the grid so existing Mon–Fri recurring slots never leak onto Sat/Sun dates.
+                      const jobsToSave = [];
+                      for (const iso of modalSelectedDates) {
+                        const dayName = weekdayKeyFromISO(iso);
+                        const daySlots = Array.from(new Set(weeklyGrid[dayName] || []))
+                          .map((k) => resolveSlotTime(k))
+                          .filter(Boolean)
+                          .sort((a, b) => a.start.localeCompare(b.start));
+                        if (daySlots.length === 0) {
+                          setModalError(`No time slots selected for ${dayName} (${iso}). Check at least one slot in the ${dayName} column.`);
+                          return;
+                        }
+                        for (const iv of daySlots) {
+                          jobsToSave.push({ iso, iv });
+                        }
+                      }
+                      setSaving(true);
+                      let okCount = 0;
+                      const errs = [];
+                      for (const { iso, iv } of jobsToSave) {
+                        try {
+                          await API.saveCustomDateInterval({
+                            IntervalId: editingCustomIntervalId || undefined,
+                            AvailableDate: iso,
+                            StartTime: iv.start,
+                            EndTime: iv.end,
+                            City: primaryCity || null,
+                            Latitude: mapPosition?.lat ?? null,
+                            Longitude: mapPosition?.lng ?? null,
+                            RadiusKm: mapRadiusKm ?? 3,
+                            HourlyRate: parsedRate,
+                          });
+                          okCount += 1;
+                        } catch (err) {
+                          errs.push(`${iso} ${iv.start}–${iv.end}: ${err?.message || 'Failed'}`);
+                        }
+                      }
+                      setSaving(false);
+                      setEditingCustomIntervalId(null);
+                      await fetchCustomDates();
+                      if (errs.length === 0) {
+                        setSaveModalStep(null);
+                        toast.success(
+                          `Saved ${okCount} one-time interval(s). Weekly recurring rules were unchanged.`
+                        );
+                      } else {
+                        setModalError(errs.join(' | '));
+                        toast.warning(`Saved ${okCount}; ${errs.length} rejected.`);
+                      }
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '10px',
+                      borderRadius: '999px',
+                      border: 'none',
+                      background: 'var(--color-primary)',
+                      color: 'var(--color-text-inverse)',
+                      fontWeight: 700,
+                      cursor: saving ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    {saving ? 'Saving...' : 'Confirm'}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

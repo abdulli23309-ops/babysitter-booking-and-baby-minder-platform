@@ -180,6 +180,12 @@ export default function BabySitterDetails() {
   });
   const [scheduleError, setScheduleError] = useState('');
   const [seriesUnavailable, setSeriesUnavailable] = useState(false);
+  const [isFavorite, setIsFavorite] = useState(false);
+  const [favoriteBusy, setFavoriteBusy] = useState(false);
+  const [isBlocked, setIsBlocked] = useState(Boolean(sitter?.IsBlockedByParent));
+  const [blockBusy, setBlockBusy] = useState(false);
+  const [childEligibilityMap, setChildEligibilityMap] = useState({});
+  const [eligibilityLoading, setEligibilityLoading] = useState(false);
 
   const finalStart = ls.StartDate || today;
   const finalEnd = ls.EndDate || finalStart;
@@ -220,6 +226,65 @@ export default function BabySitterDetails() {
     };
   }, [userId]);
 
+  // Phase 4A: Load persistent favorite & blocked state for this sitter
+  useEffect(() => {
+    if (!sitterId) return undefined;
+    let ignore = false;
+    (async () => {
+      try {
+        const [favList, blockedList] = await Promise.all([
+          API.getFavorites().catch(() => []),
+          API.getBlockedSitters().catch(() => []),
+        ]);
+        if (ignore) return;
+        if (Array.isArray(favList)) {
+          setIsFavorite(favList.some((f) => Number(f.SitterId ?? f.Sitter_ID) === Number(sitterId)));
+        }
+        if (Array.isArray(blockedList)) {
+          const blocked = blockedList.some((b) => Number(b.SitterId ?? b.Sitter_ID) === Number(sitterId));
+          setIsBlocked(blocked || Boolean(sitter?.IsBlockedByParent));
+        }
+      } catch {
+        // Non-blocking
+      }
+    })();
+    return () => {
+      ignore = true;
+    };
+  }, [sitterId, sitter?.IsBlockedByParent]);
+
+  // Phase 5A: Evaluate each child's eligibility for this sitter as of the requested service date
+  useEffect(() => {
+    if (!sitterId || !userId) return undefined;
+    let ignore = false;
+    queueMicrotask(() => {
+      if (!ignore) setEligibilityLoading(true);
+    });
+    (async () => {
+      try {
+        const list = await API.getChildEligibility(sitterId, finalStart);
+        if (!ignore && Array.isArray(list)) {
+          const map = {};
+          list.forEach((item) => {
+            if (item?.ChildId != null) map[item.ChildId] = item;
+          });
+          setChildEligibilityMap(map);
+          setSelectedChildIds((prev) => prev.filter((id) => map[id]?.IsEligible !== false));
+          if (list.some((item) => item?.IsEligible === false)) {
+            setAllChildrenSelected(false);
+          }
+        }
+      } catch {
+        // Non-blocking: backend CreateJobForSitter still enforces eligibility
+      } finally {
+        if (!ignore) setEligibilityLoading(false);
+      }
+    })();
+    return () => {
+      ignore = true;
+    };
+  }, [sitterId, userId, finalStart]);
+
   if (!sitter) {
     return (
       <div className={styles.detailsContainer}>
@@ -241,7 +306,7 @@ export default function BabySitterDetails() {
 
   const name = sitter.FullName ?? sitter.name ?? 'Verified Caregiver';
   const city = sitter.City ?? sitter.city ?? 'Islamabad';
-  const rating = Number(sitter.Rating) || 5.0;
+  const rating = Number(sitter.Rating) || 0;
   const rate = sitter.HourlyRate ?? 1200;
   const exp = sitter.ExperienceYears ?? 2;
   const pic = sitter.PictureAddress ?? sitter.profilePicture;
@@ -262,6 +327,10 @@ export default function BabySitterDetails() {
   );
 
   const handleHireClick = () => {
+    if (isBlocked) {
+      showToast?.('You have blocked this babysitter. Unblock them to request a booking.', { type: 'warning' });
+      return;
+    }
     if (children.length === 0) {
       showToast?.('Please register your child profile before booking.', { type: 'warning' });
       navigate('/set-child-profile');
@@ -270,7 +339,55 @@ export default function BabySitterDetails() {
     setShowChildModal(true);
   };
 
+  const handleToggleFavorite = async () => {
+    if (!sitterId || favoriteBusy || isBlocked) return;
+    const prev = isFavorite;
+    setFavoriteBusy(true);
+    setIsFavorite(!prev);
+    try {
+      if (prev) {
+        await API.removeFavorite(sitterId);
+        showToast?.('Removed from favorites', { type: 'info' });
+      } else {
+        await API.addFavorite(sitterId);
+        showToast?.('Added to favorites', { type: 'success' });
+      }
+    } catch (err) {
+      setIsFavorite(prev);
+      showToast?.(err?.message || 'Could not update favorite.', { type: 'error' });
+    } finally {
+      setFavoriteBusy(false);
+    }
+  };
+
+  const handleToggleBlock = async () => {
+    if (!sitterId || blockBusy) return;
+    setBlockBusy(true);
+    try {
+      if (isBlocked) {
+        await API.unblockSitter(sitterId);
+        setIsBlocked(false);
+        showToast?.('Babysitter unblocked. They can appear in your searches again.', { type: 'info' });
+      } else {
+        await API.blockSitter(sitterId);
+        setIsBlocked(true);
+        setIsFavorite(false);
+        showToast?.('Babysitter blocked and removed from favorites.', { type: 'success' });
+      }
+    } catch (err) {
+      showToast?.(err?.message || 'Could not update block status.', { type: 'error' });
+    } finally {
+      setBlockBusy(false);
+    }
+  };
+
   const toggleChildSelection = (cid) => {
+    const elig = childEligibilityMap[cid];
+    if (elig && elig.IsEligible === false) {
+      showToast?.(elig.Reason || 'This child is not eligible for this babysitter.', { type: 'warning' });
+      return;
+    }
+
     // Phase 2A — preserve childTasksMap across toggles so switching or
     // re-selecting a child restores their previous task selections.
     setChildTasksMap((prev) => (prev[cid] ? prev : { ...prev, [cid]: [] }));
@@ -380,6 +497,23 @@ export default function BabySitterDetails() {
         ? allChildIds
         : selectedChildIds;
 
+      if (finalChildIds.length === 0) {
+        showToast?.('Please select at least one eligible child.', { type: 'warning' });
+        setRequesting(false);
+        return;
+      }
+
+      const ineligibleSelected = finalChildIds
+        .map((cid) => childEligibilityMap[cid])
+        .find((elig) => elig && elig.IsEligible === false);
+      if (ineligibleSelected) {
+        const msg = ineligibleSelected.Reason || 'One or more selected children are ineligible for this babysitter.';
+        setScheduleError(msg);
+        showToast?.(msg, { type: 'warning' });
+        setRequesting(false);
+        return;
+      }
+
       const isMulti = finalChildIds.length > 1;
 
       const childTasksPayload = finalChildIds.map((cid) => ({
@@ -403,6 +537,9 @@ export default function BabySitterDetails() {
         EndTime: toTime24(finalEndTime),
         Latitude: finalLat,
         Longitude: finalLng,
+        MinAge: lockedSearch?.MinAge ?? undefined,
+        MaxAge: lockedSearch?.MaxAge ?? undefined,
+        PreferredGender: lockedSearch?.PreferredGender ?? undefined,
         IsForAllChildren: isMulti,
         AllChildIds: isMulti ? finalChildIds : [],
         EndDate: availabilityType === 'Repeat Days' ? endDate : startDate,
@@ -490,13 +627,83 @@ export default function BabySitterDetails() {
         </div>
 
         <h2 className={styles.sitterName}>{name}</h2>
-        <span className={styles.cityBadge}>📍 {city}</span>
+        <span className={styles.cityBadge}>
+          📍 {city}
+          {sitter.Age ? ` • ${sitter.Age} yrs` : ''}
+          {sitter.Gender ? ` • ${sitter.Gender}` : ''}
+        </span>
+        {(sitter.PreferredChildMinAgeYears != null || sitter.PreferredChildMaxAgeYears != null || sitter.PreferredChildGender) && (
+          <span className={styles.cityBadge} style={{ marginTop: 4 }}>
+            🧸 Accepts children
+            {sitter.PreferredChildMinAgeYears != null || sitter.PreferredChildMaxAgeYears != null
+              ? ` ${sitter.PreferredChildMinAgeYears ?? 0}–${sitter.PreferredChildMaxAgeYears ?? '18+'} yrs`
+              : ''}
+            {sitter.PreferredChildGender ? ` • ${sitter.PreferredChildGender}` : ''}
+          </span>
+        )}
         <span className={styles.verifiedTag}>
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
             <polyline points="20 6 9 17 4 12" />
           </svg>
           Certified Childcare Provider
         </span>
+
+        {/* Phase 4A: Persistent Favorite & Block actions */}
+        <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 12, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            disabled={favoriteBusy || isBlocked}
+            onClick={handleToggleFavorite}
+            style={{
+              padding: '8px 14px',
+              borderRadius: 999,
+              border: '1px solid var(--color-border)',
+              background: isFavorite ? 'rgba(232, 98, 42, 0.12)' : 'var(--color-surface)',
+              color: isFavorite ? '#E8622A' : 'var(--color-text)',
+              fontWeight: 700,
+              fontSize: 13,
+              cursor: favoriteBusy || isBlocked ? 'not-allowed' : 'pointer',
+              opacity: isBlocked ? 0.5 : 1,
+            }}
+          >
+            {isFavorite ? '♥ Favorited' : '♡ Save Favorite'}
+          </button>
+          <button
+            type="button"
+            disabled={blockBusy}
+            onClick={handleToggleBlock}
+            style={{
+              padding: '8px 14px',
+              borderRadius: 999,
+              border: isBlocked ? '1px solid #dc2626' : '1px solid var(--color-border)',
+              background: isBlocked ? '#fee2e2' : 'var(--color-surface)',
+              color: isBlocked ? '#b91c1c' : 'var(--color-text-secondary)',
+              fontWeight: 700,
+              fontSize: 13,
+              cursor: blockBusy ? 'wait' : 'pointer',
+            }}
+          >
+            {blockBusy ? 'Updating...' : isBlocked ? 'Unblock Sitter' : 'Block Sitter'}
+          </button>
+        </div>
+        {isBlocked && (
+          <div
+            role="status"
+            style={{
+              marginTop: 12,
+              padding: '10px 14px',
+              borderRadius: 12,
+              background: '#fef2f2',
+              border: '1px solid #fecaca',
+              color: '#991b1b',
+              fontSize: 13,
+              fontWeight: 600,
+              textAlign: 'center',
+            }}
+          >
+            You have blocked this babysitter. They are excluded from your search results and unavailable for new bookings. Existing active or completed bookings are not altered.
+          </div>
+        )}
       </section>
 
       {/* Pediatric Bento Stats Grid */}
@@ -525,7 +732,7 @@ export default function BabySitterDetails() {
               <polyline points="9 12 11 14 15 10" strokeWidth="2.5" />
             </svg>
           </div>
-          <span className={styles.bentoValue}>★ {rating.toFixed(1)}</span>
+          <span className={styles.bentoValue}>{rating > 0 ? `★ ${rating.toFixed(1)}` : '★ New'}</span>
           <span className={styles.bentoLabel}>SAFETY RATED</span>
         </div>
 
@@ -571,8 +778,10 @@ export default function BabySitterDetails() {
           type="button"
           className={styles.requestBookingBtn}
           onClick={handleHireClick}
+          disabled={isBlocked}
+          style={isBlocked ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
         >
-          <span>Request Booking</span>
+          <span>{isBlocked ? 'Sitter Blocked' : 'Request Booking'}</span>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
             <line x1="5" y1="12" x2="19" y2="12" />
             <polyline points="12 5 19 12 12 19" />
@@ -600,70 +809,111 @@ export default function BabySitterDetails() {
             <p style={{ margin: '6px 0 0', fontSize: '13px', color: 'var(--color-text-secondary)', fontWeight: 500 }}>Select a child and confirm your request</p>
           </div>
           <p style={{ margin: '0 0 8px', fontSize: '12px', fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase', letterSpacing: '0.6px' }}>Step 1: Select Child for Care</p>
-          {children.length > 1 && (
-            <button
-              type="button"
-              onClick={() => {
-                if (allChildrenSelected) {
-                  setAllChildrenSelected(false);
-                  setSelectedChildIds([]);
-                  setActiveChildTaskId(null);
-                } else {
-                  setAllChildrenSelected(true);
-                  setSelectedChildIds([]);   // clear any partial selection
-                  setChildTasksMap((prev) => {
-                    const next = { ...prev };
-                    children.forEach((c) => {
-                      const cid = c.Child_ID ?? c.id;
-                      if (cid && !next[cid]) next[cid] = [];
-                    });
-                    return next;
-                  });
-                  const firstCid = children[0]?.Child_ID ?? children[0]?.id ?? null;
-                  setActiveChildTaskId(firstCid);
-                }
-              }}
-              style={{
-                width: '100%',
-                padding: '12px 16px',
-                borderRadius: '16px',
-                border: allChildrenSelected ? '2px solid #E8622A' : '2px dashed #CBD5E1',
-                background: allChildrenSelected ? '#FFF1E7' : '#FFFFFF',
-                color: allChildrenSelected ? '#E8622A' : '#64748B',
-                fontWeight: 700,
-                fontSize: '14px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '8px',
-                marginBottom: '8px',
-                transition: 'all 0.2s ease',
-              }}
-            >
-              🧸 {allChildrenSelected ? 'All Children Selected' : 'Take Care for All Children'}
-            </button>
+          {eligibilityLoading && (
+            <p style={{ margin: '0 0 8px', fontSize: 12, color: 'var(--color-text-muted)' }}>Checking child eligibility for {finalStart}...</p>
           )}
+          {children.length > 1 && (() => {
+            const hasAnyIneligible = children.some((c) => {
+              const cid = c.Child_ID ?? c.id;
+              return childEligibilityMap[cid]?.IsEligible === false;
+            });
+            return (
+              <button
+                type="button"
+                disabled={hasAnyIneligible}
+                onClick={() => {
+                  if (hasAnyIneligible) return;
+                  if (allChildrenSelected) {
+                    setAllChildrenSelected(false);
+                    setSelectedChildIds([]);
+                    setActiveChildTaskId(null);
+                  } else {
+                    setAllChildrenSelected(true);
+                    setSelectedChildIds([]);
+                    setChildTasksMap((prev) => {
+                      const next = { ...prev };
+                      children.forEach((c) => {
+                        const cid = c.Child_ID ?? c.id;
+                        if (cid && !next[cid]) next[cid] = [];
+                      });
+                      return next;
+                    });
+                    const firstCid = children[0]?.Child_ID ?? children[0]?.id ?? null;
+                    setActiveChildTaskId(firstCid);
+                  }
+                }}
+                style={{
+                  width: '100%',
+                  padding: '12px 16px',
+                  borderRadius: '16px',
+                  border: allChildrenSelected ? '2px solid #E8622A' : '2px dashed #CBD5E1',
+                  background: hasAnyIneligible ? '#f1f5f9' : (allChildrenSelected ? '#FFF1E7' : '#FFFFFF'),
+                  color: hasAnyIneligible ? '#94a3b8' : (allChildrenSelected ? '#E8622A' : '#64748B'),
+                  fontWeight: 700,
+                  fontSize: '14px',
+                  cursor: hasAnyIneligible ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '8px',
+                  marginBottom: '8px',
+                  transition: 'all 0.2s ease',
+                }}
+              >
+                🧸 {hasAnyIneligible ? 'All Children Unavailable (some children ineligible)' : (allChildrenSelected ? 'All Children Selected' : 'Take Care for All Children')}
+              </button>
+            );
+          })()}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '20px', opacity: allChildrenSelected ? 0.5 : 1, transition: 'opacity 0.2s' }}>
             {children.map((child) => {
               const cid = child.Child_ID ?? child.id;
               const cname = child.ChildName ?? child.name ?? 'Child';
-              const isSelected = selectedChildIds.includes(cid);
+              const elig = childEligibilityMap[cid];
+              const isIneligible = elig && elig.IsEligible === false;
+              const isSelected = !isIneligible && selectedChildIds.includes(cid);
+              const badgeLabel = elig?.ReasonCode === 'AGE_EXCEEDED'
+                ? 'Age exceeded'
+                : elig?.ReasonCode === 'BELOW_MIN_AGE'
+                ? 'Below minimum accepted age'
+                : elig?.ReasonCode === 'GENDER_MISMATCH'
+                ? 'Child gender not accepted'
+                : 'Child information unavailable';
               return (
-                <button key={cid} type="button" onClick={() => toggleChildSelection(cid)} disabled={allChildrenSelected} style={{
-                  padding: '12px 16px', borderRadius: '16px',
-                  border: isSelected ? '2px solid #E8622A' : '2px solid transparent',
-                  background: isSelected ? '#FFFFFF' : 'rgba(255, 255, 255, 0.6)',
-                  boxShadow: isSelected ? '0 4px 12px rgba(232, 98, 42, 0.15)' : 'none',
-                  color: isSelected ? '#E8622A' : '#1A1D2E',
-                  fontWeight: isSelected ? 700 : 600, fontSize: '14px',
-                  textAlign: 'left', cursor: 'pointer',
-                  display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                  transition: 'all 0.2s ease',
-                }}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                    <span style={{ width: 36, height: 36, borderRadius: '50%', background: isSelected ? '#FFF1E7' : '#FFFFFF', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18 }}>🧸</span>
-                    {cname}
+                <button
+                  key={cid}
+                  type="button"
+                  onClick={() => toggleChildSelection(cid)}
+                  disabled={allChildrenSelected || isIneligible}
+                  style={{
+                    padding: '12px 16px',
+                    borderRadius: '16px',
+                    border: isIneligible ? '1px solid #fecaca' : (isSelected ? '2px solid #E8622A' : '2px solid transparent'),
+                    background: isIneligible ? '#fef2f2' : (isSelected ? '#FFFFFF' : 'rgba(255, 255, 255, 0.6)'),
+                    boxShadow: isSelected ? '0 4px 12px rgba(232, 98, 42, 0.15)' : 'none',
+                    color: isIneligible ? '#991b1b' : (isSelected ? '#E8622A' : '#1A1D2E'),
+                    fontWeight: isSelected ? 700 : 600,
+                    fontSize: '14px',
+                    textAlign: 'left',
+                    cursor: isIneligible ? 'not-allowed' : 'pointer',
+                    opacity: isIneligible ? 0.85 : 1,
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8,
+                    transition: 'all 0.2s ease',
+                  }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <span style={{ width: 36, height: 36, borderRadius: '50%', background: isIneligible ? '#fee2e2' : (isSelected ? '#FFF1E7' : '#FFFFFF'), display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18 }}>🧸</span>
+                    <span>
+                      {cname}
+                      {elig?.CalculatedAgeYears != null ? ` (${elig.CalculatedAgeYears} yrs)` : ''}
+                      {isIneligible && (
+                        <span style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#b91c1c', marginTop: 2 }}>
+                          {badgeLabel} — {elig.Reason}
+                        </span>
+                      )}
+                    </span>
                   </span>
                   {isSelected && <span style={{ width: 24, height: 24, borderRadius: '50%', background: 'var(--color-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--color-text-inverse)', fontSize: 12, fontWeight: 700 }}>✓</span>}
                 </button>

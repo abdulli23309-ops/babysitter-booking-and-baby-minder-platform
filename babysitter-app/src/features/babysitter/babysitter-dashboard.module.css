@@ -1,7 +1,7 @@
 .dashboardContainer {
   min-height: 100vh;
   padding: var(--space-4) var(--space-4) calc(80px + var(--space-6));
-  background: var(--color-background);
+  background: var(--gradient-pastel-soft, linear-gradient(160deg, #FBD5E5 0%, #E6DCF5 45%, #CCE6FF 100%));
   display: flex;
   flex-direction: column;
   gap: var(--space-5);

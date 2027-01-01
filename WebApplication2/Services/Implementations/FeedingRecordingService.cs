@@ -463,13 +463,19 @@ namespace WebApplication2.Services.Implementations
             // so the endpoint cannot be used to probe which GUIDs exist.
             if (row == null) { notFoundReason = "notfound"; return null; }
 
-            // Re-verify entitlement against the ROW's scope.
-            var denial = MonitoringAccess.Check(_db, currentUserId, currentRole, row.Job_ID, row.Child_ID);
-            if (denial != MonitoringDenial.Allowed)
+            // Re-verify entitlement against the ROW's scope. Completed/cancelled bookings
+            // remain playable for authorized parents/approved co-parents and the assigned
+            // sitter without requiring an active monitoring session.
+            var job = _db.Jobs.FirstOrDefault(j => j.Job_ID == row.Job_ID && !j.IsDeleted);
+            bool isParent = job != null && string.Equals(currentRole, "Parent", StringComparison.OrdinalIgnoreCase)
+                && GuardianAccessHelper.ParentCanAccessJob(_db, currentUserId, job);
+            bool isSitter = job != null && string.Equals(currentRole, "Sitter", StringComparison.OrdinalIgnoreCase)
+                && job.AssignedSitter_ID == currentUserId;
+            if (!isParent && !isSitter)
             {
                 Trace.TraceWarning(
-                    "FeedingRecordingService: playback denied for {0} (job {1}, child {2}, denial {3}).",
-                    publicId, row.Job_ID, row.Child_ID, denial);
+                    "FeedingRecordingService: playback denied for {0} (job {1}, child {2}, role {3}).",
+                    publicId, row.Job_ID, row.Child_ID, currentRole);
                 notFoundReason = "notfound";
                 return null;
             }

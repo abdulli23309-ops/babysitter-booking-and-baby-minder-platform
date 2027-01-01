@@ -9,5 +9,7 @@ namespace WebApplication2.Services.Interfaces
         void DeactivateSitter(int sitterId);
         SitterEarningsDto GetSitterEarnings(int sitterId);
         void UpdateSitter(int sitterId, UpdateSitterDto dto);
+        string GetSitterAvailabilityStatus(int sitterId);
+        string SetSitterAvailabilityStatus(int sitterId, bool paused);
     }
 }

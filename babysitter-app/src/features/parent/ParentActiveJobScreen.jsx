@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useLocation, useParams } from 'react-router-dom';
 import Modal from '../../components/ui/Modal';
 import Button from '../../components/ui/Button';
@@ -13,6 +13,8 @@ import { formatLocalDate } from '../../utils/dateUtils';
 import { AVAILABLE_TASKS, resolveTaskLabel } from '../../utils/assignedTasks';
 import ParentBottomNav from '../../components/layout/ParentBottomNav';
 import AssignedTasksCard from '../../components/ui/AssignedTasksCard';
+import ParentInstructionsPanel from './ParentInstructionsPanel';
+import TaskEvidencePanel from '../../components/monitoring/TaskEvidencePanel';
 import styles from './live-session.module.css';
 const formatChildren = (job) => {
   const list = job?.Children ?? job?.children ?? [];
@@ -50,6 +52,14 @@ export default function ParentActiveJobScreen() {
   const [taskLoading, setTaskLoading] = useState(false);
   const [taskError, setTaskError] = useState(null);
   const [taskSuccess, setTaskSuccess] = useState(null);
+  const [paymentStatus, setPaymentStatus] = useState(null);
+  const [paymentLoading, setPaymentLoading] = useState(false);
+  const [paymentMethod, setPaymentMethod] = useState('SimulatedCard');
+  const [paying, setPaying] = useState(false);
+  const [paymentError, setPaymentError] = useState(null);
+  const [extBusy, setExtBusy] = useState(false);
+  const [reassurances, setReassurances] = useState([]);
+  const lastReassuranceIdRef = useRef(null);
 
   const refreshJob = async () => {
     if (!numericJobId) return;
@@ -119,6 +129,35 @@ export default function ParentActiveJobScreen() {
     setTaskSuccess(null);
   };
 
+  // Poll sitter reassurance messages for this active booking (MON-005).
+  useEffect(() => {
+    const activeJobId = job?.Job_ID ?? numericJobId;
+    if (!activeJobId) return undefined;
+    let cancelled = false;
+    const loadReassurances = () => {
+      API.getQuickReassurance(activeJobId)
+        .then((res) => {
+          if (cancelled || !Array.isArray(res?.messages)) return;
+          setReassurances(res.messages);
+          const newest = res.messages[0];
+          const newestId = newest?.reassuranceId ?? null;
+          if (newestId != null) {
+            if (lastReassuranceIdRef.current != null && newestId !== lastReassuranceIdRef.current) {
+              toast?.success?.(`${newest.sitterName || 'Babysitter'}: ${newest.messageText}`);
+            }
+            lastReassuranceIdRef.current = newestId;
+          }
+        })
+        .catch(() => { /* keep previous messages */ });
+    };
+    loadReassurances();
+    const timer = setInterval(loadReassurances, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [job?.Job_ID, numericJobId, toast]);
+
   // Hydrate from the API: location.state.job is only a fast-paint
   // snapshot (it can be stale, e.g. missing SessionStartedAt), so
   // always refresh from the API when the URL has a job id.
@@ -141,6 +180,74 @@ export default function ParentActiveJobScreen() {
       isMounted = false;
     };
   }, [numericJobId]);
+
+  // Phase 5C: Refresh job details periodically during In Progress so CryCount updates live
+  useEffect(() => {
+    if (!numericJobId || job?.Status !== 'In Progress') return undefined;
+    let isMounted = true;
+    const timer = setInterval(async () => {
+      try {
+        const data = await API.getJobDetails(numericJobId);
+        if (isMounted && data) {
+          setJob((prev) => ({ ...(prev || {}), ...data }));
+        }
+      } catch {
+        // non-blocking
+      }
+    }, 15000);
+    return () => {
+      isMounted = false;
+      clearInterval(timer);
+    };
+  }, [numericJobId, job?.Status]);
+
+  // Phase 4C: Load simulated payment status & receipt for this booking
+  useEffect(() => {
+    if (!numericJobId) return undefined;
+    let isMounted = true;
+    queueMicrotask(() => {
+      if (isMounted) setPaymentLoading(true);
+    });
+    (async () => {
+      try {
+        const res = await API.getJobPaymentStatus(numericJobId);
+        if (isMounted) {
+          setPaymentStatus(res || null);
+          setPaymentError(null);
+        }
+      } catch {
+        if (isMounted) setPaymentStatus(null);
+      } finally {
+        if (isMounted) setPaymentLoading(false);
+      }
+    })();
+    return () => {
+      isMounted = false;
+    };
+  }, [numericJobId, job?.ExtendedMinutes, job?.Payment]);
+
+  const handleSimulatePayment = async () => {
+    if (!numericJobId || paying) return;
+    setPaying(true);
+    setPaymentError(null);
+    try {
+      const tx = await API.simulateJobPayment(numericJobId, { PaymentMethod: paymentMethod });
+      setPaymentStatus((prev) => ({
+        ...(prev || {}),
+        JobId: numericJobId,
+        IsPaid: true,
+        IsSimulated: true,
+        Transaction: tx,
+      }));
+      toast?.success?.(`Simulated payment recorded (${tx?.ReferenceCode || 'OK'})`);
+    } catch (err) {
+      const msg = err?.message || 'Simulated payment failed.';
+      setPaymentError(msg);
+      toast?.error?.(msg);
+    } finally {
+      setPaying(false);
+    }
+  };
 
   const formatTime = (totalSeconds) => {
     const h = String(Math.floor(totalSeconds / 3600)).padStart(2, '0');
@@ -252,8 +359,9 @@ export default function ParentActiveJobScreen() {
   const sessionStart = job?.SessionStartedAt ? new Date(job.SessionStartedAt).getTime() : null;
   const now = tick;
   const lastSlotEnd = job?.SlotTimes?.length ? job.SlotTimes[job.SlotTimes.length - 1].EndTime : null;
-  const scheduledEnd = (job?.JobDate && lastSlotEnd)
-    ? new Date(`${job.JobDate.split('T')[0]}T${lastSlotEnd}`).getTime() : null;
+  const effectiveEnd = job?.EffectiveEndTime || lastSlotEnd;
+  const scheduledEnd = (job?.JobDate && effectiveEnd)
+    ? new Date(`${job.JobDate.split('T')[0]}T${effectiveEnd}`).getTime() : null;
 
   const FIFTEEN_MIN_MS = 15 * 60 * 1000;
   const remaining = scheduledEnd != null ? scheduledEnd - now : null;
@@ -450,6 +558,37 @@ export default function ParentActiveJobScreen() {
       </div>
 
       {/* ── Caregiver Banner Card ── */}
+      {reassurances.length > 0 && (
+        <section
+          data-testid="parent-reassurance-banner"
+          role="status"
+          style={{
+            margin: '0 0 12px',
+            padding: '12px 14px',
+            borderRadius: '14px',
+            background: '#fff7ed',
+            border: '1px solid #fdba74',
+            color: '#9a3412',
+          }}
+        >
+          <div style={{ fontSize: '12px', fontWeight: 800, marginBottom: '4px' }}>
+            Reassurance from {reassurances[0].sitterName || 'Babysitter'}
+          </div>
+          <div style={{ fontSize: '13px', fontWeight: 600, color: '#7c2d12' }}>
+            “{reassurances[0].messageText}”
+          </div>
+          {reassurances[0].createdAtUtc && (
+            <div style={{ fontSize: '11px', color: '#9a3412', marginTop: '4px', opacity: 0.85 }}>
+              {(() => {
+                const raw = String(reassurances[0].createdAtUtc);
+                const iso = raw.endsWith('Z') || raw.includes('+') ? raw : `${raw}Z`;
+                return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+              })()}
+            </div>
+          )}
+        </section>
+      )}
+
       <div className={styles.caregiverCard}>
         <div className={styles.avatarWrapper}>
           {/* PHASE 9.4 - a NULL picture used to render <img src={null}>,
@@ -497,6 +636,34 @@ export default function ParentActiveJobScreen() {
               {formatChildren(job)}
             </p>
           ) : null}
+          {(() => {
+            const cryCount = Number(job?.CryCount ?? job?.cryCount ?? 0);
+            const childCries = Array.isArray(job?.ChildCryCounts) ? job.ChildCryCounts : [];
+            return (
+              <div
+                data-testid="active-job-cry-count"
+                style={{
+                  marginTop: 8,
+                  padding: '6px 10px',
+                  borderRadius: 10,
+                  background: cryCount > 0 ? '#fef2f2' : '#f8fafc',
+                  border: cryCount > 0 ? '1px solid #fecaca' : '1px solid var(--color-border)',
+                  color: cryCount > 0 ? '#991b1b' : 'var(--color-text-secondary)',
+                  fontSize: 12,
+                  fontWeight: 700,
+                }}
+              >
+                {cryCount > 0
+                  ? `🔔 ${cryCount} cry alert${cryCount === 1 ? '' : 's'} recorded`
+                  : 'Cry alerts: 0 (no cry incidents)'}
+                {childCries.length > 1 && (
+                  <span style={{ display: 'block', fontWeight: 500, fontSize: 11, marginTop: 2 }}>
+                    {childCries.map((c) => `${c.ChildName}: ${c.CryCount}`).join(' · ')}
+                  </span>
+                )}
+              </div>
+            );
+          })()}
         </div>
       </div>
 
@@ -696,6 +863,59 @@ export default function ParentActiveJobScreen() {
         </div>
       </div>
 
+      {/* ── Workstream C — Booking Time Extension Request ── */}
+      {['Assigned', 'Confirmed', 'Sitter Arrived', 'In Progress'].includes(status) && (
+        <div className={styles.taskManageCard} style={{ marginBottom: 12 }}>
+          <div className={styles.taskManageHeader}>
+            <span className={styles.taskManageLabel}>Extend Booking Time</span>
+            <span className={styles.taskManageHint}>
+              {job?.ExtendedMinutes > 0 ? `+${job.ExtendedMinutes} min accepted • ` : ''}
+              Requires babysitter acceptance (adds pro-rated hourly rate on acceptance)
+            </span>
+          </div>
+          {job?.PendingExtension ? (
+            <p className={styles.taskManageSuccess} role="status">
+              Pending +{job.PendingExtension.AdditionalMinutes} min request — waiting for babysitter response.
+            </p>
+          ) : (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+              {[30, 60, 120].map((mins) => (
+                <button
+                  key={mins}
+                  type="button"
+                  disabled={extBusy}
+                  onClick={async () => {
+                    if (!numericJobId || extBusy) return;
+                    setExtBusy(true);
+                    try {
+                      await API.requestJobExtension(numericJobId, mins);
+                      toast?.showToast?.(`Requested +${mins} min extension.`, 'success');
+                      await refreshJob();
+                    } catch (err) {
+                      toast?.showToast?.(err?.message || 'Could not request extension.', 'error');
+                    } finally {
+                      setExtBusy(false);
+                    }
+                  }}
+                  style={{
+                    padding: '7px 12px',
+                    borderRadius: '10px',
+                    border: '1px solid var(--color-border, #d1d5db)',
+                    background: 'var(--color-surface)',
+                    color: 'var(--color-text)',
+                    fontWeight: 600,
+                    fontSize: '12px',
+                    cursor: extBusy ? 'not-allowed' : 'pointer',
+                  }}
+                >
+                  +{mins} min
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ── Phase 10.0 — ASSIGNED TASKS (read-only display) ─
           The exact allocation the parent selected at booking time, returned
           server-side by the job-details endpoint. Sits directly below the
@@ -706,6 +926,7 @@ export default function ParentActiveJobScreen() {
         children={job.Children ?? job.children}
         childTasks={job.ChildTasks ?? job.childTasks}
         assignedTasks={job.AssignedTasks ?? job.assignedTasks}
+        taskCompletions={job.TaskCompletions ?? job.taskCompletions ?? []}
       />
 
       {/* ── Phase 2B — Parent task management (add/remove during active job) ── */}
@@ -841,6 +1062,118 @@ export default function ParentActiveJobScreen() {
           className={styles.feedingRecordingsSection}
         />
       ) : null}
+
+      {/* ── PHASE 4C: SIMULATED PAYMENT & RECEIPT ── */}
+      {numericJobId && (
+        <section
+          aria-label="Simulated Payment"
+          style={{
+            margin: '16px 16px 88px',
+            padding: 16,
+            borderRadius: 16,
+            background: 'var(--color-surface)',
+            border: '1px solid var(--color-border)',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: 'var(--color-text)' }}>
+              Simulated Payment &amp; Receipt
+            </h3>
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 700,
+                padding: '2px 8px',
+                borderRadius: 999,
+                background: 'rgb(var(--primary-rgb) / 0.1)',
+                color: 'var(--color-primary)',
+              }}
+            >
+              SIMULATED
+            </span>
+          </div>
+          <p style={{ margin: '0 0 12px', fontSize: 12, color: 'var(--color-text-secondary)' }}>
+            Records a simulated booking payment in the ledger. No real financial transaction is processed.
+          </p>
+
+          {paymentLoading ? (
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>Loading payment status...</p>
+          ) : paymentStatus?.IsPaid && paymentStatus?.Transaction ? (
+            <div style={{ padding: 12, borderRadius: 12, background: '#f0fdf4', border: '1px solid #bbf7d0', color: '#166534', fontSize: 13 }}>
+              <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                ✓ Simulated Payment Completed — PKR {Number(paymentStatus.Transaction.Amount ?? 0).toLocaleString()}
+              </div>
+              <div>Reference: <strong>{paymentStatus.Transaction.ReferenceCode}</strong></div>
+              <div>Method: {paymentStatus.Transaction.PaymentMethod}</div>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--color-text)' }}>
+                Amount Due: PKR {Number(paymentStatus?.AmountDue ?? job?.Payment ?? 0).toLocaleString()}
+              </div>
+              {paymentError && (
+                <div role="alert" style={{ fontSize: 12, color: '#dc2626', fontWeight: 600 }}>
+                  {paymentError}
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <select
+                  aria-label="Simulated payment method"
+                  value={paymentMethod}
+                  onChange={(e) => setPaymentMethod(e.target.value)}
+                  disabled={paying}
+                  style={{
+                    padding: '8px 12px',
+                    borderRadius: 10,
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-bg)',
+                    color: 'var(--color-text)',
+                    fontSize: 13,
+                  }}
+                >
+                  <option value="SimulatedCard">Simulated Card</option>
+                  <option value="SimulatedWallet">Simulated Wallet</option>
+                  <option value="SimulatedCash">Simulated Cash</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={paying || !(Number(paymentStatus?.AmountDue ?? job?.Payment ?? 0) > 0)}
+                  onClick={handleSimulatePayment}
+                  style={{
+                    padding: '8px 16px',
+                    borderRadius: 10,
+                    border: 'none',
+                    background: 'var(--color-primary)',
+                    color: 'var(--color-text-inverse)',
+                    fontSize: 13,
+                    fontWeight: 700,
+                    cursor: paying ? 'wait' : 'pointer',
+                    opacity: paying ? 0.7 : 1,
+                  }}
+                >
+                  {paying ? 'Recording...' : 'Simulate Payment'}
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {job?.Job_ID && (
+        <section style={{ margin: '12px 16px', padding: '12px', borderRadius: '14px', background: 'var(--color-surface)', border: '1px solid var(--color-border-subtle)' }}>
+          <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--color-text)', marginBottom: '8px' }}>
+            Send Instructions to Babysitter
+          </div>
+          <ParentInstructionsPanel jobId={job.Job_ID} childId={job.Child_ID ?? null} />
+          <TaskEvidencePanel
+            jobId={job.Job_ID}
+            canUpload={false}
+            children={job.Children ?? job.children ?? []}
+            childTasks={job.ChildTasks ?? job.childTasks ?? []}
+            assignedTasks={job.AssignedTasks ?? job.assignedTasks ?? []}
+          />
+        </section>
+      )}
 
       {/* ── Shared Parent Bottom Navigation ── */}
       <ParentBottomNav />

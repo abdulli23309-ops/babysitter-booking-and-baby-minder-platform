@@ -25,6 +25,11 @@ namespace WebApplication2.DTOs
         public double? Latitude { get; set; }
         public double? Longitude { get; set; }
 
+        // Workstream A: Optional eligibility preferences validated on booking creation
+        public int? MinAge { get; set; }
+        public int? MaxAge { get; set; }
+        public string PreferredGender { get; set; }
+
         // When true, AllChildIds are processed (one Job per child) instead of just ChildId
         public bool IsForAllChildren { get; set; }
 

@@ -8,13 +8,14 @@
    ============================================================ */
 
 .header {
-  position: fixed;
+  position: sticky;
   top: 0;
-  left: 0;
   width: 100%;
   max-width: var(--shell-max-width, 480px);
-  z-index: 1200;
+  margin: 0 auto;
+  z-index: var(--z-header, 1040);
   box-sizing: border-box;
+  flex-shrink: 0;
 }
 
 .inner {

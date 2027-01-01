@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import ParentBottomNav from '../../components/layout/ParentBottomNav';
+import UserAvatar from '../../components/ui/UserAvatar';
 
 const orange = 'var(--color-primary)';
 
@@ -130,19 +131,6 @@ const MainScreen = () => {
   const parentName = userData?.name || userData?.FullName || 'Parent';
   const parentPic = userData?.pictureAddress || userData?.PictureAddress || null;
 
-  const buildImageUrl = (pic) => {
-    if (!pic) return null;
-    if (pic.startsWith('http') || pic.startsWith('data:')) return pic;
-    const parts = pic.split('/');
-    if (parts.length === 2) {
-      const [type, filename] = parts;
-      return `/api/images/${type}/${filename}`;
-    }
-    return `/api/images/default/${pic}`;
-  };
-
-  const avatarUrl = buildImageUrl(parentPic);
-
   return (
     <div
       style={{
@@ -173,33 +161,15 @@ const MainScreen = () => {
             overflow: 'hidden',
             border: '3px solid var(--glass-border)',
             boxShadow: '0 4px 12px rgb(var(--shadow-ink-rgb) / 0.15)',
-            background: '#c9a87c',
             flexShrink: 0,
           }}
         >
-          {avatarUrl ? (
-            <img
-              src={avatarUrl}
-              alt={parentName}
-              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-              onError={(e) => { e.target.style.display = 'none'; }}
-            />
-          ) : (
-            <div
-              style={{
-                width: '100%',
-                height: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: 'var(--color-text-inverse)',
-                fontWeight: 800,
-                fontSize: '20px',
-              }}
-            >
-              {parentName.charAt(0).toUpperCase()}
-            </div>
-          )}
+          <UserAvatar
+            src={parentPic}
+            name={parentName}
+            size={46}
+            type="Parents"
+          />
         </div>
       </div>
 

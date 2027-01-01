@@ -522,7 +522,7 @@ export const API = {
       const failure = new Error(
         serverMessage || err?.message || 'The feeding video could not be requested.'
       );
-      failure.status = status;
+      failure.status = raw?.status ?? err?.status ?? null;
       failure.serverMessage = serverMessage;
       throw failure;
     }
@@ -603,6 +603,118 @@ export const API = {
   // can never be resolved (400) - for example one a pause already cancelled.
   sitterWithChild: (jobId, childId) =>
     apiPost('/monitoring/cry/with-child', { jobId, childId }),
+
+  // Workstream B: Global babysitter availability pause/resume
+  getSitterAvailabilityStatus: () => apiGet('/babysitter/availability-status'),
+  pauseSitterAvailability: () => apiPost('/babysitter/availability-status/pause', {}),
+  resumeSitterAvailability: () => apiPost('/babysitter/availability-status/resume', {}),
+
+  // Phase 7: Authoritative sitter work area & service radius
+  getSitterWorkArea: () => apiGet('/babysitter/work-area'),
+  saveSitterWorkArea: (payload) => apiPut('/babysitter/work-area', payload),
+
+  // Phase 5D (G5/G6): Individual calendar days off
+  getSitterDaysOff: (from = null, to = null) => {
+    const params = new URLSearchParams();
+    if (from) params.set('from', from);
+    if (to) params.set('to', to);
+    const qs = params.toString();
+    return apiGet(`/babysitter/days-off${qs ? `?${qs}` : ''}`);
+  },
+  addSitterDayOff: (offDate, reason = null) =>
+    apiPost('/babysitter/days-off', { OffDate: offDate, Reason: reason }),
+  removeSitterDayOff: (offDate) =>
+    apiDelete(`/babysitter/days-off/${encodeURIComponent(offDate)}`),
+
+  // Individual date-specific custom availability intervals (separate from weekly recurring rules)
+  getCustomDateIntervals: (params = {}) => {
+    const q = new URLSearchParams();
+    if (params.from) q.set('from', params.from);
+    if (params.to) q.set('to', params.to);
+    const qs = q.toString();
+    return apiGet(`/babysitter/custom-dates${qs ? `?${qs}` : ''}`);
+  },
+  saveCustomDateInterval: (payload) =>
+    apiPost('/babysitter/custom-dates', payload),
+  saveUpcomingDayAvailability: (payload) =>
+    apiPost('/babysitter/custom-dates/upcoming', payload),
+  deleteCustomDateInterval: (intervalId) =>
+    apiDelete(`/babysitter/custom-dates/${intervalId}`),
+
+  // Final Completion Additive APIs (/api/lc/*)
+  quoteCancellation: (payload) => apiPost('/lc/cancellation/quote', payload),
+  getSubstitutes: () => apiGet('/lc/substitutes'),
+  addSubstitute: (payload) => apiPost('/lc/substitutes', payload),
+  requestSubstitution: (payload) => apiPost('/lc/substitutes/request', payload),
+  decideSubstitution: (requestId, payload) => apiPost(`/lc/substitutes/${requestId}/decide`, payload),
+  createUrgentDayOff: (payload) => apiPost('/lc/urgent-day-off', payload),
+  sendQuickReassurance: (payload) => apiPost('/lc/reassurance', payload),
+  getQuickReassurance: (jobId) => apiGet(`/lc/reassurance/${jobId}`),
+  getAlertPreferences: () => apiGet('/lc/alert-preferences'),
+  saveAlertPreferences: (payload) => apiPut('/lc/alert-preferences', payload),
+  addParentInstruction: (payload) => apiPost('/lc/instructions', payload),
+  getJobInstructions: (jobId) => apiGet(`/lc/instructions/${jobId}`),
+  getCancellationCompensationEarnings: () => apiGet('/lc/earnings/cancellation-compensation'),
+  listTaskEvidence: (jobId) => apiGet(`/lc/task-evidence/${jobId}`),
+  uploadTaskEvidence: (formData) => apiPost('/lc/task-evidence', formData),
+  requestNurseryTaskEvidence: (payload) => apiPost('/lc/task-evidence/request', payload),
+  stopNurseryTaskEvidence: (publicId) => apiPost(`/lc/task-evidence/request/${publicId}/stop`, {}),
+  listNurseryTaskEvidenceRequests: (jobId) => apiGet(`/lc/task-evidence/requests/${jobId}`),
+  createSitterShareLink: (sitterId) => apiPost(`/lc/share-sitter/${sitterId}`, {}),
+  resolveSitterShareLink: (token) => apiGet(`/lc/shared-sitter/${encodeURIComponent(token)}`),
+  upsertCryCallInvitation: (payload) => apiPost('/lc/cry-call', payload),
+
+  // Phase 5E: Persistent Parent OSM Home Location
+  getParentHomeLocation: () => apiGet('/parent/home-location'),
+  saveParentHomeLocation: (payload) => apiPut('/parent/home-location', payload),
+
+  // Workstream C: Controlled booking time extensions
+  getJobExtensions: (jobId) => apiGet(`/jobs/${jobId}/extensions`),
+  requestJobExtension: (jobId, additionalMinutes) =>
+    apiPost(`/jobs/${jobId}/extensions/request`, { AdditionalMinutes: additionalMinutes }),
+  acceptJobExtension: (jobId, extensionId) =>
+    apiPost(`/jobs/${jobId}/extensions/${extensionId}/accept`, {}),
+  rejectJobExtension: (jobId, extensionId, reason = null) =>
+    apiPost(`/jobs/${jobId}/extensions/${extensionId}/reject`, { Reason: reason }),
+
+  // Workstream A (Phase 3): Babysitter task completion
+  getJobTasksForParticipant: (jobId) => apiGet(`/jobs/${jobId}/tasks`),
+  completeJobTask: (jobId, childId, taskId) =>
+    apiPost(`/jobs/${jobId}/tasks/complete`, { ChildId: childId, TaskId: taskId }),
+
+  // Workstream C (Phase 3): Manual parent-triggered soothing playback on paired nursery device
+  triggerManualSoothingPlayback: (childId) =>
+    apiPost(`/family/children/${childId}/soothing-media/play`, {}),
+
+  // Phase 4A: Persistent parent favorites & blocked sitters
+  getFavorites: () => apiGet('/parent/favorites'),
+  addFavorite: (sitterId) => apiPost(`/parent/favorites/${sitterId}`, {}),
+  removeFavorite: (sitterId) => apiDelete(`/parent/favorites/${sitterId}`),
+
+  getBlockedSitters: () => apiGet('/parent/blocked-sitters'),
+  blockSitter: (sitterId, reason = null) =>
+    apiPost(`/parent/blocked-sitters/${sitterId}`, reason ? { Reason: reason } : {}),
+  unblockSitter: (sitterId) => apiDelete(`/parent/blocked-sitters/${sitterId}`),
+
+  // Phase 4B: Intelligent babysitter recommendations
+  getRecommendations: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.append(k, String(v));
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiGet(`/matching/recommendations${suffix}`);
+  },
+
+  // Phase 5A: Per-child eligibility for a babysitter as of serviceDate
+  getChildEligibility: (sitterId, serviceDate = null) =>
+    apiGet(`/matching/babysitter/${sitterId}/child-eligibility${serviceDate ? `?serviceDate=${encodeURIComponent(serviceDate)}` : ''}`),
+
+  // Phase 4C: Simulated payment & earnings ledger
+  getJobPaymentStatus: (jobId) => apiGet(`/jobs/${jobId}/payment`),
+  simulateJobPayment: (jobId, payload = {}) => apiPost(`/jobs/${jobId}/payment/simulate`, payload),
+  getSitterPaymentTransactions: (sitterId) => apiGet(`/babysitter/earnings/${sitterId}/transactions`),
+  getParentPayments: () => apiGet('/parent/payments'),
 };
 
 export default API;

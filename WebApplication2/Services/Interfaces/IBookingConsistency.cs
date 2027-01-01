@@ -27,11 +27,16 @@ namespace WebApplication2.Services.Interfaces
             int sitterId, DateTime jobDate, TimeSpan startTime, TimeSpan endTime, List<int> requiredSlotIds, string city = null, int? excludeJobId = null);
 
         /// <summary>
-        /// Validates an already-created job using its persisted time slots.  This
+        /// Validates an already-created job using its persisted time slots. This
         /// is used at assignment time, rather than trusting availability that was
         /// checked when the booking was created.
+        /// <paramref name="excludeJobId"/> excludes a job from conflict checks only.
+        /// <paramref name="geoSourceJobId"/> identifies the existing dbo.Job row whose
+        /// persisted Latitude/Longitude are checked against the sitter's authoritative
+        /// work-area radius (skipping strict city substring filtering when valid
+        /// coordinates exist; falling back to <paramref name="city"/> when both are NULL).
         /// </summary>
-        void ValidateJobAvailability(int sitterId, DateTime? jobDate, List<int> requiredSlotIds, string city = null, int? excludeJobId = null);
+        void ValidateJobAvailability(int sitterId, DateTime? jobDate, List<int> requiredSlotIds, string city = null, int? excludeJobId = null, int? geoSourceJobId = null);
 
         /// <summary>
         /// Checks for a pre-existing assignment conflict for a sitter on a specific date/slots.

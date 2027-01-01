@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Web.Http;
@@ -394,6 +394,213 @@ namespace WebApplication2.Controllers
             catch (InvalidOperationException ex)
                 { return BadRequest(ex.Message); }
             catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        // ---------------- WORKSTREAM C: BOOKING TIME EXTENSIONS ----------------
+        [HttpGet]
+        [Route("{jobId:int}/extensions")]
+        public IHttpActionResult GetJobExtensions(int jobId)
+        {
+            var userId = ClaimsPrincipalHelper.GetUserId();
+            var role = ClaimsPrincipalHelper.GetRole();
+            if (userId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                return Ok(_jobService.GetJobExtensions(jobId, userId, role));
+            }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
+            catch (UnauthorizedAccessException ex)
+                { return Content(HttpStatusCode.Forbidden, ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        [HttpPost]
+        [Route("{jobId:int}/extensions/request")]
+        public IHttpActionResult RequestJobExtension(int jobId, [FromBody] RequestJobExtensionDto dto)
+        {
+            var userId = ClaimsPrincipalHelper.GetUserId();
+            var role = ClaimsPrincipalHelper.GetRole();
+            if (userId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+            if (dto == null)
+                return BadRequest("Extension request payload is required.");
+
+            try
+            {
+                var created = _jobService.RequestJobExtension(jobId, dto.AdditionalMinutes, userId, role);
+                return Ok(created);
+            }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
+            catch (UnauthorizedAccessException ex)
+                { return Content(HttpStatusCode.Forbidden, ex.Message); }
+            catch (InvalidOperationException ex)
+                { return BadRequest(ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        [HttpPost]
+        [Route("{jobId:int}/extensions/{extensionId:int}/accept")]
+        public IHttpActionResult AcceptJobExtension(int jobId, int extensionId)
+        {
+            var userId = ClaimsPrincipalHelper.GetUserId();
+            var role = ClaimsPrincipalHelper.GetRole();
+            if (userId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                var updated = _jobService.AcceptJobExtension(jobId, extensionId, userId, role);
+                return Ok(updated);
+            }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
+            catch (UnauthorizedAccessException ex)
+                { return Content(HttpStatusCode.Forbidden, ex.Message); }
+            catch (InvalidOperationException ex)
+                { return BadRequest(ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        [HttpPost]
+        [Route("{jobId:int}/extensions/{extensionId:int}/reject")]
+        public IHttpActionResult RejectJobExtension(int jobId, int extensionId, [FromBody] RejectJobExtensionDto dto)
+        {
+            var userId = ClaimsPrincipalHelper.GetUserId();
+            var role = ClaimsPrincipalHelper.GetRole();
+            if (userId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                var updated = _jobService.RejectJobExtension(jobId, extensionId, dto?.Reason, userId, role);
+                return Ok(updated);
+            }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
+            catch (UnauthorizedAccessException ex)
+                { return Content(HttpStatusCode.Forbidden, ex.Message); }
+            catch (InvalidOperationException ex)
+                { return BadRequest(ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        // ---------------- WORKSTREAM A (PHASE 3): TASK COMPLETION ----------------
+        [HttpGet]
+        [Route("{jobId:int}/tasks")]
+        public IHttpActionResult GetJobTasks(int jobId)
+        {
+            var userId = ClaimsPrincipalHelper.GetUserId();
+            var role = ClaimsPrincipalHelper.GetRole();
+            if (userId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                var details = _jobService.GetJobTasksForParticipant(jobId, userId, role);
+                return Ok(new
+                {
+                    jobId = details.Job_ID,
+                    taskAllocationVersion = details.TaskAllocationVersion,
+                    childTasks = details.ChildTasks,
+                    assignedTasks = details.AssignedTasks,
+                    taskCompletions = details.TaskCompletions
+                });
+            }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
+            catch (UnauthorizedAccessException ex)
+                { return Content(HttpStatusCode.Forbidden, ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        [HttpPost]
+        [Route("{jobId:int}/tasks/complete")]
+        public IHttpActionResult CompleteJobTask(int jobId, [FromBody] CompleteJobTaskDto dto)
+        {
+            var userId = ClaimsPrincipalHelper.GetUserId();
+            var role = ClaimsPrincipalHelper.GetRole();
+            if (userId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+            if (dto == null)
+                return BadRequest("Task completion payload is required.");
+
+            try
+            {
+                var completion = _jobService.CompleteJobTask(jobId, dto.ChildId, dto.TaskId, userId, role);
+                return Ok(completion);
+            }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
+            catch (UnauthorizedAccessException ex)
+                { return Content(HttpStatusCode.Forbidden, ex.Message); }
+            catch (InvalidOperationException ex)
+                { return BadRequest(ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        [HttpGet]
+        [Route("{jobId:int}/payment")]
+        public IHttpActionResult GetJobPaymentStatus(int jobId)
+        {
+            var userId = ClaimsPrincipalHelper.GetUserId();
+            var role = ClaimsPrincipalHelper.GetRole();
+            if (userId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new WebApplication2.Models.BabySitterBooking_and_BabyMinderEntities())
+                {
+                    return Ok(PaymentLedgerHelper.GetJobPaymentStatus(db, jobId, userId, role));
+                }
+            }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
+            catch (UnauthorizedAccessException ex)
+                { return Content(HttpStatusCode.Forbidden, ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        [HttpPost]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("{jobId:int}/payment/simulate")]
+        public IHttpActionResult SimulateJobPayment(int jobId, [FromBody] SimulateCheckoutRequestDto dto)
+        {
+            var userId = ClaimsPrincipalHelper.GetUserId();
+            if (userId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new WebApplication2.Models.BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var tx = PaymentLedgerHelper.SimulateCheckout(db, jobId, userId, dto);
+                    return Ok(tx);
+                }
+            }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
+            catch (UnauthorizedAccessException ex)
+                { return Content(HttpStatusCode.Forbidden, ex.Message); }
+            catch (DuplicatePaymentException ex)
+                { return Content(HttpStatusCode.Conflict, ex.Message); }
+            catch (PaymentUnavailableException ex)
+                { return Content(HttpStatusCode.ServiceUnavailable, ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+            catch (InvalidOperationException ex)
                 { return BadRequest(ex.Message); }
         }
     }

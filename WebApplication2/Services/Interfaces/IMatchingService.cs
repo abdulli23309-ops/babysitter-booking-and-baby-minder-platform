@@ -10,5 +10,6 @@ namespace WebApplication2.Services.Interfaces
         List<SitterDTO> SearchSitters(SearchSittersDTO dto);
         List<MatchingJobDto> GetJobRequestsForSitter(int sitterId);
         SitterDTO GetBabysitterDetails(int id);
+        List<RecommendedSitterDto> GetRecommendations(int parentId, RecommendationQueryDto query);
     }
 }

@@ -61,6 +61,7 @@ export default function ChildCryAlertScreen() {
   const [escalation, setEscalation] = useState(null);
   const [acknowledging, setAcknowledging] = useState(false);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [soothingBlobState, setSoothingBlobState] = useState(null);
   const soothingVideoRef = useRef(null);
   const navigate = useNavigate();
   const { showToast } = useToast();
@@ -102,9 +103,41 @@ export default function ChildCryAlertScreen() {
     };
   }, []);
 
+  const soothingBlobUrl =
+    escalation?.IsFallbackActive &&
+    escalation?.SoothingMediaUrl &&
+    soothingBlobState?.childId === escalation?.Child_ID
+      ? soothingBlobState.url
+      : null;
+
+  // Fetch soothing media using authenticated Bearer request -> object URL
+  useEffect(() => {
+    let active = true;
+    let objectUrl = null;
+    const childId = escalation?.Child_ID;
+    if (!escalation?.IsFallbackActive || !escalation?.SoothingMediaUrl || !childId) {
+      return () => {};
+    }
+
+    API.getSoothingMediaBlob(childId)
+      .then((blob) => {
+        if (!active || !blob) return;
+        objectUrl = URL.createObjectURL(blob);
+        setSoothingBlobState({ childId, url: objectUrl });
+      })
+      .catch(() => {
+        if (active) setSoothingBlobState(null);
+      });
+
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [escalation?.IsFallbackActive, escalation?.SoothingMediaUrl, escalation?.Child_ID]);
+
   // Handle autoplay for soothing fallback video with muted-first resilience
   useEffect(() => {
-    if (escalation?.IsFallbackActive && soothingVideoRef.current) {
+    if (escalation?.IsFallbackActive && soothingBlobUrl && soothingVideoRef.current) {
       const playPromise = soothingVideoRef.current.play();
       if (playPromise !== undefined) {
         playPromise.catch(() => {
@@ -117,7 +150,7 @@ export default function ChildCryAlertScreen() {
         });
       }
     }
-  }, [escalation?.IsFallbackActive]);
+  }, [escalation?.IsFallbackActive, soothingBlobUrl]);
 
   const handleAcknowledge = async () => {
     if (!escalation?.AlertId) return;
@@ -232,7 +265,7 @@ export default function ChildCryAlertScreen() {
               </div>
               <video
                 ref={soothingVideoRef}
-                src={escalation.SoothingMediaUrl}
+                src={soothingBlobUrl || undefined}
                 controls
                 playsInline
                 autoPlay
@@ -243,6 +276,16 @@ export default function ChildCryAlertScreen() {
             /* Live Camera Frame */
             <div className={styles.cameraFrame} style={{ width: '100%', margin: '0 0 var(--space-4, 16px)' }}>
               <LiveCameraPreview />
+            </div>
+          )}
+
+          {escalation?.CallPromptStatus === 'Prompted' && (
+            <div style={{
+              width: '100%', padding: '10px 12px', borderRadius: 12, marginBottom: 12,
+              background: 'rgba(37, 99, 235, 0.08)', border: '1px solid rgba(37, 99, 235, 0.25)',
+              fontSize: 12, color: 'var(--color-text-secondary, #374151)', textAlign: 'center'
+            }}>
+              <strong>Video-Call Prompt Active</strong> (not yet connected) — tap &ldquo;Join Live Video Monitoring&rdquo; below to connect without interrupting the nursery camera.
             </div>
           )}
 

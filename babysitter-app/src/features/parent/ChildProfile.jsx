@@ -5,6 +5,7 @@ import BackButton from '../../components/ui/BackButton';
 import LoadingSpinner from '../../components/ui/LoadingSpinner';
 import EmptyState from '../../components/ui/EmptyState';
 import Button from '../../components/ui/Button';
+import UserAvatar from '../../components/ui/UserAvatar';
 import { useAuth } from '../auth/AuthContext';
 import { API } from '../../services/api';
 import styles from './child-profile.module.css';
@@ -19,27 +20,12 @@ const calculateAge = (dob) => {
   return Math.max(0, age);
 };
 
-const buildImageUrl = (pic) => {
-  if (!pic || typeof pic !== 'string') return null;
-  if (pic.startsWith('http://') || pic.startsWith('https://') || pic.startsWith('data:')) return pic;
-  const clean = pic.replace(/\\/g, '/').replace(/^\/+/, '');
-  const parts = clean.split('/');
-  if (parts.length === 2) {
-    const [type, filename] = parts;
-    return `/api/images/${type}/${filename}`;
-  }
-  return `/api/images/Children/${clean}`;
-};
-
 export default function ChildProfile() {
   const navigate = useNavigate();
   const { userId } = useAuth();
 
   const [children, setChildren] = useState([]);
   const [loading, setLoading] = useState(() => Boolean(userId));
-  // Phase 5.1: per-card avatar failure map so a 404'd child photo degrades to the
-  // 👶 placeholder instead of leaving an empty coloured circle.
-  const [failedAvatars, setFailedAvatars] = useState({});
 
   useEffect(() => {
     let ignore = false;
@@ -130,9 +116,8 @@ export default function ChildProfile() {
 
               const gender = child.Gender ?? child.gender ?? null;
 
-              const avatarUrl = buildImageUrl(
-                child.PictureAddress ?? child.pictureAddress ?? child.picture ?? child.Picture
-              );
+              const rawPicture =
+                child.PictureAddress ?? child.pictureAddress ?? child.picture ?? child.Picture ?? null;
 
               const notes =
                 child.SpecialRequirements ??
@@ -150,18 +135,13 @@ export default function ChildProfile() {
                 <div key={childId} className={styles.childCard}>
                   <div className={styles.cardHeaderRow}>
                     <div className={styles.childAvatar}>
-                      {avatarUrl && !failedAvatars[childId] ? (
-                        <img
-                          src={avatarUrl}
-                          alt={name}
-                          className={styles.childAvatarImg}
-                          onError={() =>
-                            setFailedAvatars((prev) => ({ ...prev, [childId]: true }))
-                          }
-                        />
-                      ) : (
-                        '👶'
-                      )}
+                      <UserAvatar
+                        src={rawPicture}
+                        name={name}
+                        size={52}
+                        type="Children"
+                        className={styles.childAvatarImg}
+                      />
                     </div>
                     <div className={styles.childInfo}>
                       <h4 className={styles.childName}>{name}</h4>

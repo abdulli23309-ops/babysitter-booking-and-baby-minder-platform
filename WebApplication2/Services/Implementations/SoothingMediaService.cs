@@ -26,8 +26,10 @@ namespace WebApplication2.Services.Implementations
 
         private string GetStorageDirectory()
         {
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string target = Path.Combine(baseDir, "App_Data", "SoothingMedia");
+            string configured = System.Configuration.ConfigurationManager.AppSettings["SoothingMediaStorageRoot"];
+            string target = !string.IsNullOrWhiteSpace(configured)
+                ? configured.Trim()
+                : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "App_Data", "SoothingMedia");
             if (!Directory.Exists(target))
             {
                 Directory.CreateDirectory(target);

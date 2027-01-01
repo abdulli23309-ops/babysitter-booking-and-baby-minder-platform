@@ -80,6 +80,8 @@ namespace WebApplication2.Services.Implementations
             var sitter = _db.Babysitters.FirstOrDefault(b => b.Sitter_ID == sitterId && !b.IsDeleted);
             if (sitter == null)
                 throw new KeyNotFoundException("Sitter not found.");
+            if (SitterEligibilityHelper.IsSitterPaused(sitter.AvailabilityStatus))
+                throw new InvalidOperationException("This babysitter has paused their availability and is not accepting new bookings.");
 
             var effective = _evaluator?.GetEffectiveSlots(sitterId, jobDate.Date, city);
 
@@ -97,7 +99,53 @@ namespace WebApplication2.Services.Implementations
             }
         }
 
-        public void ValidateJobAvailability(int sitterId, DateTime? jobDate, List<int> requiredSlotIds, string city = null, int? excludeJobId = null)
+        private sealed class JobGeoRow
+        {
+            public double? Latitude { get; set; }
+            public double? Longitude { get; set; }
+        }
+
+        private string ResolveEffectiveCityFilterAndEnforceRadius(int sitterId, int? geoSourceJobId, string city)
+        {
+            if (!geoSourceJobId.HasValue || geoSourceJobId.Value <= 0)
+                return city;
+
+            var coords = _db.Database.SqlQuery<JobGeoRow>(
+                "SELECT Latitude, Longitude FROM dbo.Job WHERE Job_ID = @p0 AND IsDeleted = 0",
+                new SqlParameter("@p0", SqlDbType.Int) { Value = geoSourceJobId.Value })
+                .FirstOrDefault();
+
+            if (coords == null || (!coords.Latitude.HasValue && !coords.Longitude.HasValue))
+                return city;
+
+            if (!coords.Latitude.HasValue || !coords.Longitude.HasValue)
+                throw new InvalidOperationException("Booking location coordinates are incomplete and cannot be validated.");
+
+            double lat = coords.Latitude.Value;
+            double lng = coords.Longitude.Value;
+            if (double.IsNaN(lat) || double.IsInfinity(lat) || lat < -90.0 || lat > 90.0 ||
+                double.IsNaN(lng) || double.IsInfinity(lng) || lng < -180.0 || lng > 180.0)
+            {
+                throw new InvalidOperationException("Booking location coordinates are invalid and cannot be validated.");
+            }
+
+            var wa = SitterWorkAreaHelper.GetWorkArea(_db, sitterId);
+            if (wa != null && wa.HasWorkArea && wa.Latitude.HasValue && wa.Longitude.HasValue && wa.RadiusKm.HasValue)
+            {
+                double distanceKm = GeoHelper.HaversineDistanceKm(lat, lng, wa.Latitude.Value, wa.Longitude.Value);
+                if (distanceKm > wa.RadiusKm.Value)
+                {
+                    var sitter = _db.Babysitters.FirstOrDefault(b => b.Sitter_ID == sitterId && !b.IsDeleted);
+                    string sitterName = sitter != null ? sitter.FullName : "This sitter";
+                    throw new InvalidOperationException(
+                        $"Your selected location is {distanceKm:F1} km away, which is outside {sitterName}'s service radius of {wa.RadiusKm.Value:F1} km.");
+                }
+            }
+
+            return null;
+        }
+
+        public void ValidateJobAvailability(int sitterId, DateTime? jobDate, List<int> requiredSlotIds, string city = null, int? excludeJobId = null, int? geoSourceJobId = null)
         {
             if (!jobDate.HasValue)
                 throw new InvalidOperationException("Booking date is required.");
@@ -113,13 +161,15 @@ namespace WebApplication2.Services.Implementations
             if (slots.Select(s => s.Slot_ID).Distinct().Count() != uniqueSlotIds.Count)
                 throw new InvalidOperationException("Booking contains an invalid time slot.");
 
+            string effectiveCityFilter = ResolveEffectiveCityFilterAndEnforceRadius(sitterId, geoSourceJobId, city);
+
             ValidateSingleDayAvailability(
                 sitterId,
                 jobDate.Value.Date,
                 slots.Min(s => s.StartTime.Value),
                 slots.Max(s => s.EndTime.Value),
                 uniqueSlotIds,
-                city,
+                effectiveCityFilter,
                 excludeJobId);
         }
 
@@ -175,7 +225,47 @@ namespace WebApplication2.Services.Implementations
                 new SqlParameter("@p1", dateOnly),
                 new SqlParameter("@p2", (object)excludeJobId ?? DBNull.Value)).FirstOrDefault();
 
-            return acceptedConflictCount > 0;
+            if (acceptedConflictCount > 0)
+                return true;
+
+            // 3. Accepted booking time-extension overlap check (when JobExtensionRequest table exists)
+            if (JobExtensionHelper.HasExtensionTable(_db))
+            {
+                var reqTimes = _db.TimeSlots
+                    .Where(ts => !ts.IsDeleted && conflictSlots.Contains(ts.Slot_ID) && ts.StartTime.HasValue && ts.EndTime.HasValue)
+                    .Select(ts => new { Start = ts.StartTime.Value, End = ts.EndTime.Value })
+                    .ToList();
+                if (reqTimes.Any())
+                {
+                    DateTime reqStart = dateOnly.Add(reqTimes.Min(x => x.Start));
+                    DateTime reqEnd = dateOnly.Add(reqTimes.Max(x => x.End));
+                    int extOverlap = _db.Database.SqlQuery<int>(
+                        @"SELECT COUNT(1)
+                          FROM dbo.JobExtensionRequest jer
+                          INNER JOIN dbo.Job j ON j.Job_ID = jer.Job_ID
+                          WHERE jer.Sitter_ID = @p0
+                            AND jer.Status = 'Accepted'
+                            AND jer.IsDeleted = 0
+                            AND j.IsDeleted = 0
+                            AND j.Status IN (@p1, @p2, @p3)
+                            AND CAST(j.JobDate AS DATE) = @p4
+                            AND (@p5 IS NULL OR j.Job_ID <> @p5)
+                            AND jer.PreviousEndAt < @p6
+                            AND jer.ProposedEndAt > @p7",
+                        new SqlParameter("@p0", sitterId),
+                        new SqlParameter("@p1", assignedStatus),
+                        new SqlParameter("@p2", inProgressStatus),
+                        new SqlParameter("@p3", arrivedStatus),
+                        new SqlParameter("@p4", dateOnly),
+                        new SqlParameter("@p5", (object)excludeJobId ?? DBNull.Value),
+                        new SqlParameter("@p6", reqEnd),
+                        new SqlParameter("@p7", reqStart)).FirstOrDefault();
+                    if (extOverlap > 0)
+                        return true;
+                }
+            }
+
+            return false;
         }
 
         public string FindSeriesConflictDate(int sitterId, int seriesId, int excludeJobId)
@@ -238,6 +328,8 @@ namespace WebApplication2.Services.Implementations
             var sitter = _db.Babysitters.FirstOrDefault(b => b.Sitter_ID == sitterId && !b.IsDeleted);
             if (sitter == null)
                 throw new KeyNotFoundException("Sitter not found.");
+            if (SitterEligibilityHelper.IsSitterPaused(sitter.AvailabilityStatus))
+                throw new InvalidOperationException("This babysitter has paused their availability and is not accepting new bookings.");
 
             foreach (var occurrenceDate in occurrenceDates)
             {

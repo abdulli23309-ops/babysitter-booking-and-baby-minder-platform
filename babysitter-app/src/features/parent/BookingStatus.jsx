@@ -12,6 +12,8 @@ import styles from './booking-status.module.css';
 import SeriesPaginationBar from '../../components/series/SeriesPaginationBar';
 import SeriesContractOverview from '../../components/series/SeriesContractOverview';
 import SeriesRollup from '../../components/series/SeriesRollup';
+import TaskEvidencePanel from '../../components/monitoring/TaskEvidencePanel';
+import FeedingRecordingsPanel from '../../components/monitoring/FeedingRecordingsPanel';
 import { isSeriesTerminal } from '../../utils/seriesStatus';
 const formatChildren = (job) => {
   const list = job?.Children ?? job?.children ?? [];
@@ -1148,6 +1150,35 @@ export default function BookingStatus() {
           </button>
         )}
           </>
+        )}
+
+        {/* Task Video Evidence & Feeding Recordings (separate categories; available for active, completed, and cancelled bookings) */}
+        {job?.Job_ID && (
+          <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <TaskEvidencePanel
+              jobId={job.Job_ID}
+              canUpload={false}
+              children={job.Children ?? job.children ?? []}
+              childTasks={job.ChildTasks ?? job.childTasks ?? []}
+              assignedTasks={job.AssignedTasks ?? job.assignedTasks ?? []}
+            />
+            {(() => {
+              const kids = job.Children ?? job.children ?? [];
+              const childIds = kids.length > 0
+                ? kids.map((c) => ({ id: c.Child_ID ?? c.childId, name: c.ChildName ?? c.childName })).filter((c) => c.id)
+                : (job.Child_ID ? [{ id: job.Child_ID, name: job.ChildName || '' }] : []);
+              return childIds.map((kid) => (
+                <div key={`feed-${kid.id}`}>
+                  {childIds.length > 1 && kid.name && (
+                    <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--color-text-secondary)', marginBottom: 4 }}>
+                      {kid.name}
+                    </div>
+                  )}
+                  <FeedingRecordingsPanel jobId={job.Job_ID} childId={kid.id} />
+                </div>
+              ));
+            })()}
+          </div>
         )}
 
         {/* Phase 6.1: Session Feedback — only a completed session has mutual

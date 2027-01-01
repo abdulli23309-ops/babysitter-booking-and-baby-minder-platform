@@ -95,6 +95,16 @@ namespace WebApplication2.Services.Implementations
 
                 if (IsLocked(sitterId))
                     continue;
+                if (ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, jobParentId, sitterId))
+                    continue;
+                try
+                {
+                    ChildEligibilityHelper.ValidateChildrenForSitter(_db, sitterId, ChildEligibilityHelper.GetJobChildIds(_db, job), job.JobDate);
+                }
+                catch (InvalidOperationException)
+                {
+                    continue;
+                }
 
                 _db.Database.ExecuteSqlCommand(
                     "INSERT INTO JobInvitation (Job_ID, Sitter_ID, Status, InvitedAt) VALUES (@p0, @p1, @p2, @p3)",
@@ -491,6 +501,22 @@ namespace WebApplication2.Services.Implementations
                     return Fail("This job was already assigned.", isConflict: true);
                 }
 
+                if (job.Parent_ID.HasValue && ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, job.Parent_ID.Value, currentSitterId))
+                {
+                    tx.Rollback();
+                    return Fail("This booking cannot be accepted because the parent has blocked this babysitter.");
+                }
+
+                try
+                {
+                    ChildEligibilityHelper.ValidateChildrenForSitter(_db, currentSitterId, ChildEligibilityHelper.GetJobChildIds(_db, job), job.JobDate);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    tx.Rollback();
+                    return Fail(ex.Message);
+                }
+
                 // Revalidate availability and conflicts via the shared helper
                 // after taking the sitter lock.  This uses the same effective
                 // availability policy as matching and hiring.
@@ -499,7 +525,7 @@ namespace WebApplication2.Services.Implementations
                     .Select(js => js.Slot_ID.Value)
                     .ToList();
 
-                helper.ValidateJobAvailability(currentSitterId, job.JobDate, requiredSlots, job.City, excludeJobId: job.Job_ID);
+                helper.ValidateJobAvailability(currentSitterId, job.JobDate, requiredSlots, job.City, excludeJobId: job.Job_ID, geoSourceJobId: job.Job_ID);
 
                 // Phase A (post-demo fix): the accept below cascades to EVERY
                 // invitation of this sitter in the series, so the conflict check
@@ -532,9 +558,20 @@ namespace WebApplication2.Services.Implementations
                     foreach (var seriesJob in _db.Jobs.Where(j => j.JobSeries_ID == job.JobSeries_ID.Value &&
                                                                    !j.IsDeleted && j.Status == openStatus).ToList())
                     {
+                        try
+                        {
+                            ChildEligibilityHelper.ValidateChildrenForSitter(
+                                _db, currentSitterId, ChildEligibilityHelper.GetJobChildIds(_db, seriesJob), seriesJob.JobDate);
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            tx.Rollback();
+                            return Fail(ex.Message);
+                        }
+
                         var seriesSlots = _db.JobTimeSlots.Where(js => js.Job_ID == seriesJob.Job_ID && js.Slot_ID.HasValue)
                             .Select(js => js.Slot_ID.Value).ToList();
-                        helper.ValidateJobAvailability(currentSitterId, seriesJob.JobDate, seriesSlots, seriesJob.City, excludeJobId: seriesJob.Job_ID);
+                        helper.ValidateJobAvailability(currentSitterId, seriesJob.JobDate, seriesSlots, seriesJob.City, excludeJobId: seriesJob.Job_ID, geoSourceJobId: seriesJob.Job_ID);
                     }
                 }
 
@@ -765,6 +802,22 @@ namespace WebApplication2.Services.Implementations
                             return Fail("One or more selected occurrences are no longer open.", isConflict: true);
                         }
 
+                        if (job.Parent_ID.HasValue && ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, job.Parent_ID.Value, currentSitterId))
+                        {
+                            tx.Rollback();
+                            return Fail("One or more selected occurrences cannot be accepted because the parent has blocked this babysitter.");
+                        }
+
+                        try
+                        {
+                            ChildEligibilityHelper.ValidateChildrenForSitter(_db, currentSitterId, ChildEligibilityHelper.GetJobChildIds(_db, job), job.JobDate);
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            tx.Rollback();
+                            return Fail(ex.Message);
+                        }
+
                         var requiredSlots = _db.JobTimeSlots
                             .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
                             .Select(js => js.Slot_ID.Value)
@@ -779,7 +832,7 @@ namespace WebApplication2.Services.Implementations
                             }
                         }
 
-                        helper.ValidateJobAvailability(currentSitterId, job.JobDate, requiredSlots, job.City, excludeJobId: job.Job_ID);
+                        helper.ValidateJobAvailability(currentSitterId, job.JobDate, requiredSlots, job.City, excludeJobId: job.Job_ID, geoSourceJobId: job.Job_ID);
 
                         int updated = _db.Database.ExecuteSqlCommand(
                             "UPDATE JobInvitation SET Status = @p0, RespondedAt = @p1 " +
@@ -977,7 +1030,11 @@ namespace WebApplication2.Services.Implementations
                         .ToList();
 
                     // Revalidate conflict AFTER lock (excluding this job itself, since the sitter already accepted it)
-                    helper.ValidateJobAvailability(dto.SitterId, job.JobDate, requiredSlots, job.City, excludeJobId: job.Job_ID);
+                    if (job.Parent_ID.HasValue && ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, job.Parent_ID.Value, dto.SitterId))
+                        throw new InvalidOperationException("You have blocked this babysitter and cannot hire them.");
+
+                    ChildEligibilityHelper.ValidateChildrenForSitter(_db, dto.SitterId, ChildEligibilityHelper.GetJobChildIds(_db, job), job.JobDate);
+                    helper.ValidateJobAvailability(dto.SitterId, job.JobDate, requiredSlots, job.City, excludeJobId: job.Job_ID, geoSourceJobId: job.Job_ID);
 
                     // Revalidate series-wide conflicts AFTER lock
                     if (job.JobSeries_ID.HasValue)
@@ -993,6 +1050,11 @@ namespace WebApplication2.Services.Implementations
                                                             !j.IsDeleted &&
                                                             j.Status == openStatusHire)
                                                  .ToList();
+                        foreach (var sj in seriesJobs)
+                        {
+                            ChildEligibilityHelper.ValidateChildrenForSitter(
+                                _db, dto.SitterId, ChildEligibilityHelper.GetJobChildIds(_db, sj), sj.JobDate);
+                        }
                         var acceptedSeriesInvitations = _db.Database.SqlQuery<int>(
                             "SELECT COUNT(*) FROM JobInvitation WHERE Sitter_ID = @p0 AND Status = @p1 " +
                             "AND Job_ID IN (SELECT Job_ID FROM Job WHERE JobSeries_ID = @p2 AND IsDeleted = 0 AND Status = @p3)",
@@ -1005,7 +1067,7 @@ namespace WebApplication2.Services.Implementations
                         {
                             var seriesSlots = _db.JobTimeSlots.Where(js => js.Job_ID == seriesJob.Job_ID && js.Slot_ID.HasValue)
                                                               .Select(js => js.Slot_ID.Value).ToList();
-                            helper.ValidateJobAvailability(dto.SitterId, seriesJob.JobDate, seriesSlots, seriesJob.City, excludeJobId: seriesJob.Job_ID);
+                            helper.ValidateJobAvailability(dto.SitterId, seriesJob.JobDate, seriesSlots, seriesJob.City, excludeJobId: seriesJob.Job_ID, geoSourceJobId: seriesJob.Job_ID);
                         }
                     }
                 // Chosen sitter -> Hired (only from Accepted: exactly-once)

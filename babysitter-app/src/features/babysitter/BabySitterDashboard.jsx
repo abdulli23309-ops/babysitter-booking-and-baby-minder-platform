@@ -3,18 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import BabysitterBottomNav from '../../components/layout/BabysitterBottomNav';
 import { useAuth } from '../auth/AuthContext';
 import { apiGet } from '../../services/apiClient';
+import UserAvatar from '../../components/ui/UserAvatar';
 import styles from './babysitter-dashboard.module.css';
-
-const buildImageUrl = (pic) => {
-  if (!pic) return null;
-  if (pic.startsWith('http') || pic.startsWith('data:')) return pic;
-  const parts = pic.split('/');
-  if (parts.length === 2) {
-    const [type, filename] = parts;
-    return `/api/images/${type}/${filename}`;
-  }
-  return `/api/images/default/${pic}`;
-};
 
 export default function BabySitterDashboard() {
   const navigate = useNavigate();
@@ -23,11 +13,10 @@ export default function BabySitterDashboard() {
   const [jobRequestCount, setJobRequestCount] = useState(0);
   const [totalEarnings, setTotalEarnings] = useState(0);
   const [dbAvatar, setDbAvatar] = useState(null);
-  const [imgError, setImgError] = useState(false);
+  const [sitterRating, setSitterRating] = useState(0);
 
   const sitterName = user?.name ?? user?.FullName ?? user?.Username ?? 'Babysitter';
-  const sitterAvatar = buildImageUrl(dbAvatar || user?.profilePicture || user?.PictureAddress) || null;
-  const avatarSrc = sitterAvatar;
+  const sitterAvatar = dbAvatar || user?.profilePicture || user?.PictureAddress || user?.pictureAddress || null;
 
   useEffect(() => {
     let ignore = false;
@@ -53,8 +42,9 @@ export default function BabySitterDashboard() {
 
       try {
         const profileData = await apiGet(`/matching/babysitter/${userId}`);
-        if (!ignore && profileData?.PictureAddress) {
-          setDbAvatar(profileData.PictureAddress);
+        if (!ignore && profileData) {
+          if (profileData.PictureAddress) setDbAvatar(profileData.PictureAddress);
+          setSitterRating(Number(profileData.Rating) || 0);
         }
       } catch {
         // Fallback gracefully
@@ -101,18 +91,13 @@ export default function BabySitterDashboard() {
             onClick={() => navigate('/my-profile')}
             aria-label="Babysitter Profile"
           >
-            {avatarSrc && !imgError ? (
-              <img
-                src={avatarSrc}
-                alt={sitterName}
-                className={styles.avatarImg}
-                onError={() => setImgError(true)}
-              />
-            ) : (
-              <div className={styles.avatarFallback}>
-                {(sitterName.trim().charAt(0) || 'B').toUpperCase()}
-              </div>
-            )}
+            <UserAvatar
+              src={sitterAvatar}
+              name={sitterName}
+              size={44}
+              type="Sitters"
+              className={styles.avatarImg}
+            />
           </button>
         </div>
       </header>
@@ -245,7 +230,7 @@ export default function BabySitterDashboard() {
                 </svg>
               </div>
               <span className={styles.badgePill} style={{ background: 'var(--color-warning-tint)', color: 'var(--color-warning-strong)' }}>
-                ★ 5.0
+                {sitterRating > 0 ? `★ ${sitterRating.toFixed(1)}` : '★ New'}
               </span>
             </div>
             <div className={styles.bentoBottom}>

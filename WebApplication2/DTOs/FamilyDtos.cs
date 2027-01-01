@@ -129,6 +129,10 @@ namespace WebApplication2.DTOs
         public bool CanCurrentCallerAcknowledge { get; set; }
         public bool HasSoothingMedia { get; set; }
         public string SoothingMediaUrl { get; set; }
+
+        // Workstream B (Phase 3): Explicit video-call prompt semantics (never fakes connected state)
+        public string CallPromptStatus { get; set; }
+        public bool IsVideoCallConnected { get; set; }
     }
 
     public class CryEscalationHistoryDto
@@ -475,6 +479,10 @@ namespace WebApplication2.DTOs
         public bool Enabled { get; set; }
         public bool HasSoothingMedia { get; set; }
         public string SoothingMediaUrl { get; set; }
+
+        // Workstream B (Phase 3): Explicit video-call prompt semantics (never fakes connected state)
+        public string CallPromptStatus { get; set; }
+        public bool IsVideoCallConnected { get; set; }
     }
 
     public class EscalationSequenceStepDto

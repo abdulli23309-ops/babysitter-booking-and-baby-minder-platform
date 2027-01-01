@@ -16,6 +16,10 @@ namespace WebApplication2.DTOs
         public int ExperienceYears { get; set; }
         public decimal HourlyRate { get; set; }
         public string PictureAddress { get; set; }
+        public string Gender { get; set; }
+        public int? PreferredChildMinAgeYears { get; set; }
+        public int? PreferredChildMaxAgeYears { get; set; }
+        public string PreferredChildGender { get; set; }
     }
 
     public class LoginDTO
@@ -57,5 +61,13 @@ namespace WebApplication2.DTOs
         public DateTime? DOB { get; set; }
         public int? ExperienceYears { get; set; }
         public decimal? HourlyRate { get; set; }
+        public string Gender { get; set; }
+        public int? PreferredChildMinAgeYears { get; set; }
+        public int? PreferredChildMaxAgeYears { get; set; }
+        public string PreferredChildGender { get; set; }
+        public bool ClearChildMinAge { get; set; }
+        public bool ClearChildMaxAge { get; set; }
+        public bool? AcceptsMultipleChildren { get; set; }
+        public int? MaxChildrenPerBooking { get; set; }
     }
 }

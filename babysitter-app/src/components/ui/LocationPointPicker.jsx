@@ -43,6 +43,19 @@ const customPinIcon = L.divIcon({
   popupAnchor: [0, -32],
 });
 
+function isValidLatLng(lat, lng) {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180
+  );
+}
+
 /** Captures map clicks (click-to-place the home pin). */
 function MapEventsHandler({ onPick }) {
   useMapEvents({
@@ -53,19 +66,65 @@ function MapEventsHandler({ onPick }) {
   return null;
 }
 
-function MapRecenter({ center }) {
+/**
+ * Recenters the single Leaflet map instance ONLY when lat/lng actually change.
+ * Uses primitive deps + epsilon ref check so unrelated re-renders (typing, tile
+ * loading flags, dropdown toggles) never call setView() or interrupt tile loads.
+ */
+function MapRecenter({ lat, lng }) {
   const map = useMap();
+  const lastCenteredRef = useRef({ lat, lng });
+
   useEffect(() => {
-    if (center && typeof center.lat === 'number' && typeof center.lng === 'number') {
-      map.setView([center.lat, center.lng], map.getZoom(), { animate: true });
+    if (!isValidLatLng(lat, lng)) return;
+    const prev = lastCenteredRef.current;
+    const changed =
+      Math.abs(prev.lat - lat) > 1e-6 ||
+      Math.abs(prev.lng - lng) > 1e-6;
+    if (!changed) return;
+    lastCenteredRef.current = { lat, lng };
+    map.setView([lat, lng], map.getZoom(), { animate: true });
+  }, [lat, lng, map]);
+
+  return null;
+}
+
+/**
+ * Keeps Leaflet container size accurate across mobile viewport resizes and
+ * container visibility transitions without recreating the map instance.
+ */
+function MapResizeObserver() {
+  const map = useMap();
+
+  useEffect(() => {
+    const container = map.getContainer();
+    if (!container) return undefined;
+
+    const rafId = window.requestAnimationFrame(() => {
+      map.invalidateSize({ animate: false });
+    });
+
+    let observer = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        map.invalidateSize({ animate: false });
+      });
+      observer.observe(container);
     }
-  }, [center, map]);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      if (observer) observer.disconnect();
+    };
+  }, [map]);
+
   return null;
 }
 
 export default function LocationPointPicker({
   center = { lat: 33.6844, lng: 73.0479 },
   value,
+  address,
   onChange,
   onResolved,
   showSearch = false,
@@ -76,62 +135,121 @@ export default function LocationPointPicker({
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState([]);
-  // Flip to true once the newest reverse-geocode resolves; earlier callbacks
-  // that finish late check this and abort instead of overwriting a newer result.
-  const resolvedRef = useRef(false);
+  // Monotonic sequence ID + AbortController so superseded geocode requests can
+  // never overwrite a newer selection.
+  const geocodeSeqRef = useRef(0);
+  const geocodeAbortRef = useRef(null);
+  const searchAbortRef = useRef(null);
   // Latest resolved address text for the live-pin display.
-  const [resolvedAddress, setResolvedAddress] = useState('');
+  const [localAddress, setLocalAddress] = useState('');
+  const [tilesLoading, setTilesLoading] = useState(false);
+  const [tileError, setTileError] = useState(false);
 
+  const displayedAddress = address !== undefined ? address : localAddress;
+
+  useEffect(() => {
+    return () => {
+      geocodeSeqRef.current += 1;
+      if (geocodeAbortRef.current) geocodeAbortRef.current.abort();
+      if (searchAbortRef.current) searchAbortRef.current.abort();
+    };
+  }, []);
 
   const activePosition =
-    value && typeof value.lat === 'number' && typeof value.lng === 'number'
+    value && isValidLatLng(value.lat, value.lng)
       ? value
       : center;
 
-  const lat = activePosition?.lat ?? 33.6844;
-  const lng = activePosition?.lng ?? 73.0479;
+  const lat = isValidLatLng(activePosition?.lat, activePosition?.lng) ? activePosition.lat : 33.6844;
+  const lng = isValidLatLng(activePosition?.lat, activePosition?.lng) ? activePosition.lng : 73.0479;
 
   /**
    * Reverse geocode via free Nominatim (OpenStreetMap) — no API key needed.
    * Extracts the closest human-readable address plus the broader city.
-   * Gracefully handles failures (ocean pins, network errors, rate limits).
+   * Respects AbortSignal so superseded requests cancel cleanly.
    */
-  const resolveAddress = useCallback(
-    async (point) => {
-      try {
-        const url =
-          `https://nominatim.openstreetmap.org/reverse?format=jsonv2` +
-          `&lat=${point.lat}&lon=${point.lng}&zoom=16&addressdetails=1`;
-        const res = await fetch(url, { headers: { Accept: 'application/json' } });
-        if (!res.ok) throw new Error(`Nominatim ${res.status}`);
-        const data = await res.json();
-        const a = data?.address || {};
-        const city =
-          a.city || a.town || a.village || a.municipality || a.county || null;
-        const label =
-          data?.display_name ||
-          [a.road, a.suburb, a.neighbourhood].filter(Boolean).join(', ') ||
-          null;
-        if (!label && !city) throw new Error('No address found');
-        return { lat: point.lat, lng: point.lng, address: label, city };
-      } catch {
-        // Graceful degradation: pin still lands, only the label/city stay stale.
-        return { lat: point.lat, lng: point.lng, address: null, city: null };
-      }
-    },
-    []
-  );
+  const resolveAddress = useCallback(async (point, signal) => {
+    try {
+      const url =
+        `https://nominatim.openstreetmap.org/reverse?format=jsonv2` +
+        `&lat=${point.lat}&lon=${point.lng}&zoom=16&addressdetails=1`;
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal,
+      });
+      if (!res.ok) throw new Error(`Nominatim ${res.status}`);
+      const data = await res.json();
+      const a = data?.address || {};
+      const city =
+        a.city || a.town || a.village || a.municipality || a.county || null;
+      const label =
+        data?.display_name ||
+        [a.road, a.suburb, a.neighbourhood].filter(Boolean).join(', ') ||
+        null;
+      if (!label && !city) throw new Error('No address found');
+      return { lat: point.lat, lng: point.lng, address: label, city };
+    } catch (err) {
+      if (err?.name === 'AbortError') return null;
+      return { lat: point.lat, lng: point.lng, address: null, city: null };
+    }
+  }, []);
 
-  /** Single entry point for any new pin location (map click, drag, GPS). */
+  /**
+   * Single entry point for any new pin location (map click, drag, GPS, search pick).
+   * When `known` metadata (e.g., from forward-geocode dropdown) is supplied, it
+   * updates coordinates + label atomically with zero competing reverse-geocode call.
+   */
   const handleNewPoint = useCallback(
-    async (point) => {
-      if (!point || typeof point.lat !== 'number') return;
-      if (onChange) onChange({ lat: point.lat, lng: point.lng });
-      const resolved = await resolveAddress(point);
-      if (resolvedRef.current) return; // a newer pick superseded this one
-      if (onResolved) onResolved(resolved);
-      setResolvedAddress(resolved.address || resolved.city || '');
-      if (resolved.address || resolved.city) {
+    async (point, known = null, source = 'map_pin') => {
+      if (!point || !isValidLatLng(point.lat, point.lng)) return;
+
+      const seq = ++geocodeSeqRef.current;
+      if (geocodeAbortRef.current) {
+        geocodeAbortRef.current.abort();
+        geocodeAbortRef.current = null;
+      }
+
+      const immediateAddress = known?.address ?? null;
+      const immediateCity = known?.city ?? null;
+
+      if (onChange) {
+        onChange({
+          lat: point.lat,
+          lng: point.lng,
+          address: immediateAddress,
+          city: immediateCity,
+          source,
+        });
+      }
+
+      if (immediateAddress || immediateCity) {
+        const display = immediateAddress || immediateCity;
+        setLocalAddress(display);
+        if (onResolved) {
+          onResolved({
+            lat: point.lat,
+            lng: point.lng,
+            address: immediateAddress,
+            city: immediateCity,
+            source,
+          });
+        }
+        toast.success(immediateCity ? `Location set: ${immediateCity}` : 'Location set');
+        return;
+      }
+
+      // Clear stale label immediately while reverse-geocoding the new coordinates.
+      setLocalAddress('');
+      const controller = new AbortController();
+      geocodeAbortRef.current = controller;
+
+      const resolved = await resolveAddress(point, controller.signal);
+      if (!resolved || seq !== geocodeSeqRef.current) return; // superseded or aborted
+
+      const label = resolved.address || resolved.city || '';
+      setLocalAddress(label);
+      if (onResolved) onResolved({ ...resolved, source });
+      if (label) {
         toast.success(resolved.city ? `Location set: ${resolved.city}` : 'Location set');
       } else {
         toast.info('Pin placed — address lookup unavailable here.');
@@ -142,15 +260,21 @@ export default function LocationPointPicker({
 
   /** Forward geocode via Nominatim — search an area name and show results dropdown. */
   const handleSearch = useCallback(async () => {
-    if (!query.trim() || searching) return;
+    const trimmed = query.trim();
+    if (!trimmed || searching) return;
+    if (searchAbortRef.current) searchAbortRef.current.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
     setSearching(true);
     setSearchResults([]);
     try {
       const url =
-        `https://nominatim.openstreetmap.org/search?format=jsonv2` +
-        `&q=${encodeURIComponent(query.trim())}&limit=5`;
+        `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1` +
+        `&q=${encodeURIComponent(trimmed)}&limit=5`;
       const res = await fetch(url, {
         headers: { 'Accept-Language': 'en' },
+        signal: controller.signal,
       });
       if (!res.ok) throw new Error(`Nominatim search failed (${res.status})`);
       const data = await res.json();
@@ -159,25 +283,42 @@ export default function LocationPointPicker({
         return;
       }
       setSearchResults(
-        data.map((r) => ({
-          display: r.display_name,
-          lat: parseFloat(r.lat),
-          lng: parseFloat(r.lon),
-        }))
+        data
+          .map((r) => {
+            const a = r?.address || {};
+            const parsedLat = parseFloat(r.lat);
+            const parsedLng = parseFloat(r.lon);
+            if (!isValidLatLng(parsedLat, parsedLng)) return null;
+            return {
+              display: r.display_name,
+              city: a.city || a.town || a.village || a.municipality || a.county || null,
+              lat: parsedLat,
+              lng: parsedLng,
+            };
+          })
+          .filter(Boolean)
       );
-    } catch {
-      toast.warning('Search failed. Check your connection and try again.');
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        toast.warning('Search failed. Check your connection and try again.');
+      }
     } finally {
-      setSearching(false);
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+        setSearching(false);
+      }
     }
   }, [query, searching, toast]);
 
-  /** Pick a result from the autocomplete dropdown — drop the pin and update LIVE PIN. */
+  /** Pick a result from the autocomplete dropdown — update pin + address atomically. */
   const handleSearchPick = useCallback(
     (result) => {
       setSearchResults([]);
-      resolvedRef.current = false;
-      handleNewPoint({ lat: result.lat, lng: result.lng });
+      handleNewPoint(
+        { lat: result.lat, lng: result.lng },
+        { address: result.display, city: result.city },
+        'search'
+      );
     },
     [handleNewPoint]
   );
@@ -193,12 +334,21 @@ export default function LocationPointPicker({
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setLocating(false);
-        resolvedRef.current = false;
-        handleNewPoint({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        handleNewPoint(
+          { lat: pos.coords.latitude, lng: pos.coords.longitude },
+          null,
+          'gps'
+        );
       },
-      () => {
+      (err) => {
         setLocating(false);
-        toast.warning('Could not get your location. Drop the pin manually.');
+        if (err?.code === 1) {
+          toast.warning('Location permission denied. Enable location access or pick on the map.');
+        } else if (err?.code === 3) {
+          toast.warning('Location request timed out. Try again or pick on the map.');
+        } else {
+          toast.warning('Location unavailable. Drop the pin manually.');
+        }
       },
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
     );
@@ -260,7 +410,7 @@ export default function LocationPointPicker({
         <ul className={styles.searchDropdown}>
           {searchResults.map((r, i) => (
             <li
-              key={i}
+              key={`${r.lat}-${r.lng}-${i}`}
               className={styles.searchDropdownItem}
               onClick={() => handleSearchPick(r)}
             >
@@ -290,6 +440,11 @@ export default function LocationPointPicker({
             <TileLayer
               attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
               url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+              eventHandlers={{
+                loading: () => { setTilesLoading(true); },
+                load: () => { setTilesLoading(false); setTileError(false); },
+                tileerror: () => { setTilesLoading(false); setTileError(true); },
+              }}
             />
 
             {/* Exact home-location pin — draggable, NO radius circle (parent = point, not area) */}
@@ -301,22 +456,32 @@ export default function LocationPointPicker({
                 dragend(e) {
                   const marker = e.target;
                   if (marker) {
-                    resolvedRef.current = false;
                     const p = marker.getLatLng();
-                    handleNewPoint({ lat: p.lat, lng: p.lng });
+                    handleNewPoint({ lat: p.lat, lng: p.lng }, null, 'map_drag');
                   }
                 },
               }}
             />
 
-            <MapRecenter center={{ lat, lng }} />
-            <MapEventsHandler onPick={(p) => { resolvedRef.current = false; handleNewPoint(p); }} />
+            <MapResizeObserver />
+            <MapRecenter lat={lat} lng={lng} />
+            <MapEventsHandler onPick={(p) => handleNewPoint(p, null, 'map_pin')} />
           </MapContainer>
 
-          {/* Coordinates chip — bottom-left (GPS button owns bottom-right) */}
+          {/* Coordinates chip — bottom-left */}
           <div className={styles.coords}>
             {lat.toFixed(4)}, {lng.toFixed(4)}
           </div>
+          {tilesLoading && (
+            <div style={{ fontSize: 11, color: 'var(--color-text-secondary)', marginTop: 4 }} role="status">
+              Loading OpenStreetMap tiles...
+            </div>
+          )}
+          {tileError && (
+            <div style={{ fontSize: 11, color: '#b91c1c', marginTop: 4 }} role="alert">
+              Map tiles had trouble loading. You can still place or drag the pin, or search an area above.
+            </div>
+          )}
         </>
       )}
 
@@ -327,9 +492,9 @@ export default function LocationPointPicker({
           <circle cx="12" cy="10" r="3" />
         </svg>
         <span className={styles.livePinText}>
-          {resolvedAddress || 'Tap the map or search to set your location'}
+          {displayedAddress || 'Tap the map or search to set your location'}
         </span>
-        {resolvedAddress && (
+        {displayedAddress && (
           <span className={styles.livePinBadge}>LIVE PIN</span>
         )}
       </div>

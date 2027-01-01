@@ -34,7 +34,7 @@ const Icons = {
 
 const UpdateParentProfile = () => {
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, updateSession } = useAuth();
   // Parent_ID of the signed-in parent. Both profile endpoints are ownership-guarded
   // server-side (403 when the claim does not match), so no client trust is assumed.
   const parentId = Number(user?.userId || localStorage.getItem('userId'));
@@ -150,6 +150,15 @@ const UpdateParentProfile = () => {
       });
 
       await API.updateParentProfile(parentId, payload);
+      if (user) {
+        const nextUser = { ...user, name: payload.FullName };
+        if (newPicturePath) {
+          nextUser.pictureAddress = newPicturePath;
+          nextUser.PictureAddress = newPicturePath;
+          setProfileImage(newPicturePath);
+        }
+        updateSession({ user: nextUser });
+      }
       setSuccess('Profile updated.');
       setProfileFile(null); // consumed
       setTimeout(() => navigate('/my-profile'), 1500);

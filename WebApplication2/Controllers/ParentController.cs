@@ -65,7 +65,24 @@ namespace WebApplication2.Controllers
                 string password = httpRequest.Form["Password"];
                 string phone = httpRequest.Form["PhoneNumber"];
                 string address = httpRequest.Form["Address"] ?? "Not Provided";
+                string rawHomeLat = httpRequest.Form["HomeLatitude"];
+                string rawHomeLng = httpRequest.Form["HomeLongitude"];
+                string homeAddressLabel = httpRequest.Form["HomeAddressLabel"];
                 bool useDefault = httpRequest.Form["UseDefaultPicture"] == "true";
+
+                double? parsedHomeLat = null;
+                double? parsedHomeLng = null;
+                if (!string.IsNullOrWhiteSpace(rawHomeLat) || !string.IsNullOrWhiteSpace(rawHomeLng))
+                {
+                    if (!double.TryParse(rawHomeLat, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var latVal)
+                        || !double.TryParse(rawHomeLng, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var lngVal)
+                        || !ParentHomeLocationHelper.TryValidateCoordinates(latVal, lngVal, out string coordErr))
+                    {
+                        return BadRequest("Valid HomeLatitude and HomeLongitude coordinates are required.");
+                    }
+                    parsedHomeLat = latVal;
+                    parsedHomeLng = lngVal;
+                }
 
                 if (string.IsNullOrWhiteSpace(fullName) ||
                     string.IsNullOrWhiteSpace(email) ||
@@ -85,13 +102,9 @@ namespace WebApplication2.Controllers
                     if (db.Parents.Any(p => p.EmailAddress == email || p.Username == username))
                         return BadRequest("A user with this Email or Username already exists.");
 
-                    // Handle image file â€“ save to server, store filename only
+                    // Handle image file – save to server, store filename only (null when no photo uploaded)
                     string fileName = null;
-                    if (useDefault || httpRequest.Files.Count == 0)
-                    {
-                        fileName = "default_parent.jpg"; // make sure this file exists in Images/Parents/
-                    }
-                    else
+                    if (!useDefault && httpRequest.Files.Count > 0)
                     {
                         var postedFile = httpRequest.Files[0];
                         if (postedFile != null && postedFile.ContentLength > 0)
@@ -113,10 +126,6 @@ namespace WebApplication2.Controllers
                             string fullPath = Path.Combine(folderPath, fileName);
                             postedFile.SaveAs(fullPath);
                         }
-                        else
-                        {
-                            fileName = "default_parent.jpg";
-                        }
                     }
 
                     var newParent = new Parent
@@ -127,12 +136,22 @@ namespace WebApplication2.Controllers
                         Password = PasswordHasher.HashPassword(password), // B4: hashed at rest
                         PhoneNumber = phone,
                         Address = address,
-                        PictureAddress = "Parents/" + fileName, // filename only, no base64
+                        PictureAddress = fileName != null ? "Parents/" + fileName : null,
                         CreatedAt = DateTime.Now     // fix NULL issue
                     };
 
                     db.Parents.Add(newParent);
                     db.SaveChanges();
+
+                    if (parsedHomeLat.HasValue && parsedHomeLng.HasValue)
+                    {
+                        ParentHomeLocationHelper.SaveHomeLocation(
+                            db,
+                            newParent.Parent_ID,
+                            parsedHomeLat.Value,
+                            parsedHomeLng.Value,
+                            homeAddressLabel);
+                    }
 
                     return Ok(new { message = "Parent Registered Successfully" });
                 }
@@ -327,36 +346,8 @@ namespace WebApplication2.Controllers
             }
         }
 
-        [HttpPut]
-        [Route("child/{childId}")]
-        public IHttpActionResult UpdateChild(int childId)
-        {
-            if (childId <= 0)
-                return BadRequest("Valid Child ID is required.");
-
-            try
-            {
-                int currentUserId = ClaimsPrincipalHelper.GetUserId();
-                var result = _childService.UpdateChild(childId, HttpContext.Current.Request, currentUserId);
-                return Ok(new { message = "Child profile updated successfully", childId = result.ChildId });
-            }
-            catch (KeyNotFoundException)
-            {
-                return Content(HttpStatusCode.NotFound, "Child not found.");
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                return Content(HttpStatusCode.Forbidden, ex.Message);
-            }
-            catch (ArgumentException ex)
-            {
-                return BadRequest(ex.Message);
-            }
-            catch (Exception ex)
-            {
-                return BadRequest("Error updating child: " + ex.Message);
-            }
-        }
+        // UpdateChild (PUT api/parent/child/{childId}) is owned by ChildrenController
+        // to avoid duplicate attribute-route ambiguity on api/parent/child/{childId}.
 
 
         [HttpPost]
@@ -483,8 +474,9 @@ namespace WebApplication2.Controllers
                 if (job == null)
                     return Content(HttpStatusCode.NotFound, "Job not found.");
 
-                // B5 IDOR: a Parent may only view their own jobs.
-                if (ClaimsPrincipalHelper.GetRole() == UserRole.Parent.ToDisplayString() && job.Parent_ID != ClaimsPrincipalHelper.GetUserId())
+                // B5 IDOR: a Parent may only view their own or linked-guardian jobs.
+                if (ClaimsPrincipalHelper.GetRole() == UserRole.Parent.ToDisplayString()
+                    && !_jobService.CanParentAccessJob(jobId, ClaimsPrincipalHelper.GetUserId()))
                     return Content(HttpStatusCode.Forbidden, "Access denied: you may only view your own bookings.");
 
                 return Ok(job);
@@ -544,13 +536,13 @@ namespace WebApplication2.Controllers
         private static string ResolveParentPictureAddress(string pictureAddress)
         {
             if (string.IsNullOrWhiteSpace(pictureAddress))
-                return "eidParent-avatar.jpg";
+                return null;
 
             string raw = pictureAddress.Trim();
 
-            // Explicitly identified Sitter-typed placeholder(s).
-            if (IsSitterSpecificPicture(raw))
-                return "eidParent-avatar.jpg";
+            // Return null for stock/placeholder filenames so the frontend renders the initials avatar.
+            if (IsSitterSpecificPicture(raw) || raw.ToLowerInvariant().Contains("eidparent"))
+                return null;
 
             return raw;
         }
@@ -562,8 +554,9 @@ namespace WebApplication2.Controllers
 
             string v = value.Trim().ToLowerInvariant();
 
-            // Known Sitter-typed placeholders / defaults.
-            if (v.Contains("eidSst") || v.Contains("default_sitter") || v.Contains("defaultsitter"))
+            // Known Sitter-typed or stock placeholders / defaults.
+            if (v.Contains("eidsst") || v.Contains("default_sitter") || v.Contains("defaultsitter")
+                || v.Contains("default_parent") || v.Contains("default-avatar"))
                 return true;
 
             // Any value that names the Sitter image folder directly.
@@ -794,6 +787,224 @@ namespace WebApplication2.Controllers
             {
                 return BadRequest("Update Error: " + ex.Message);
             }
+        }
+
+        // ---------------- PHASE 4A: PERSISTENT FAVORITES & BABYSITTER BLOCKING ----------------
+        [HttpGet]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("favorites")]
+        public IHttpActionResult GetFavorites()
+        {
+            int parentId = ClaimsPrincipalHelper.GetUserId();
+            if (parentId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    return Ok(ParentSitterPreferenceHelper.GetFavoriteSitters(db, parentId));
+                }
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error retrieving favorites: " + ex.Message);
+            }
+        }
+
+        [HttpPost]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("favorites/{sitterId:int}")]
+        public IHttpActionResult AddFavorite(int sitterId)
+        {
+            int parentId = ClaimsPrincipalHelper.GetUserId();
+            if (parentId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var fav = ParentSitterPreferenceHelper.AddFavorite(db, parentId, sitterId);
+                    return Ok(fav);
+                }
+            }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
+            catch (InvalidOperationException ex)
+                { return BadRequest(ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        [HttpDelete]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("favorites/{sitterId:int}")]
+        public IHttpActionResult RemoveFavorite(int sitterId)
+        {
+            int parentId = ClaimsPrincipalHelper.GetUserId();
+            if (parentId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    bool removed = ParentSitterPreferenceHelper.RemoveFavorite(db, parentId, sitterId);
+                    return Ok(new { removed, sitterId });
+                }
+            }
+            catch (InvalidOperationException ex)
+                { return BadRequest(ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        [HttpGet]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("blocked-sitters")]
+        public IHttpActionResult GetBlockedSitters()
+        {
+            int parentId = ClaimsPrincipalHelper.GetUserId();
+            if (parentId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    return Ok(ParentSitterPreferenceHelper.GetBlockedSitters(db, parentId));
+                }
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error retrieving blocked sitters: " + ex.Message);
+            }
+        }
+
+        [HttpPost]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("blocked-sitters/{sitterId:int}")]
+        public IHttpActionResult BlockSitter(int sitterId, [FromBody] BlockSitterRequestDto dto)
+        {
+            int parentId = ClaimsPrincipalHelper.GetUserId();
+            if (parentId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var blocked = ParentSitterPreferenceHelper.BlockSitter(db, parentId, sitterId, dto?.Reason);
+                    return Ok(blocked);
+                }
+            }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
+            catch (InvalidOperationException ex)
+                { return BadRequest(ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        [HttpDelete]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("blocked-sitters/{sitterId:int}")]
+        public IHttpActionResult UnblockSitter(int sitterId)
+        {
+            int parentId = ClaimsPrincipalHelper.GetUserId();
+            if (parentId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    bool unblocked = ParentSitterPreferenceHelper.UnblockSitter(db, parentId, sitterId);
+                    return Ok(new { unblocked, sitterId });
+                }
+            }
+            catch (InvalidOperationException ex)
+                { return BadRequest(ex.Message); }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+        }
+
+        [HttpGet]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("payments")]
+        public IHttpActionResult GetParentPayments()
+        {
+            int parentId = ClaimsPrincipalHelper.GetUserId();
+            if (parentId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            using (var db = new BabySitterBooking_and_BabyMinderEntities())
+            {
+                return Ok(PaymentLedgerHelper.GetParentTransactions(db, parentId));
+            }
+        }
+
+        // ---------------- PHASE 5E: PERSISTENT PARENT OSM HOME LOCATION ----------------
+        [HttpGet]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("home-location")]
+        public IHttpActionResult GetHomeLocation()
+        {
+            int parentId = ClaimsPrincipalHelper.GetUserId();
+            if (parentId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            using (var db = new BabySitterBooking_and_BabyMinderEntities())
+            {
+                var loc = ParentHomeLocationHelper.GetHomeLocation(db, parentId);
+                return Ok(new
+                {
+                    hasHomeLocation = loc.HasHomeLocation,
+                    homeLatitude = loc.HomeLatitude,
+                    homeLongitude = loc.HomeLongitude,
+                    homeAddressLabel = loc.HomeAddressLabel
+                });
+            }
+        }
+
+        [HttpPut]
+        [SessionAuthorize(Roles = "Parent")]
+        [Route("home-location")]
+        public IHttpActionResult SaveHomeLocation([FromBody] UpdateParentHomeLocationDto dto)
+        {
+            int parentId = ClaimsPrincipalHelper.GetUserId();
+            if (parentId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            string err = null;
+            if (dto == null || !ParentHomeLocationHelper.TryValidateCoordinates(dto.HomeLatitude, dto.HomeLongitude, out err))
+                return BadRequest(err ?? "HomeLatitude and HomeLongitude are required.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var saved = ParentHomeLocationHelper.SaveHomeLocation(
+                        db,
+                        parentId,
+                        dto.HomeLatitude.Value,
+                        dto.HomeLongitude.Value,
+                        dto.HomeAddressLabel);
+                    return Ok(new
+                    {
+                        hasHomeLocation = saved.HasHomeLocation,
+                        homeLatitude = saved.HomeLatitude,
+                        homeLongitude = saved.HomeLongitude,
+                        homeAddressLabel = saved.HomeAddressLabel,
+                        message = "Home location saved successfully."
+                    });
+                }
+            }
+            catch (ArgumentException ex)
+                { return BadRequest(ex.Message); }
+            catch (KeyNotFoundException ex)
+                { return Content(HttpStatusCode.NotFound, ex.Message); }
         }
 
     }

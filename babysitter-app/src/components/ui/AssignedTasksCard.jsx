@@ -13,8 +13,20 @@ export default function AssignedTasksCard({
   children = [],
   childTasks = [],
   assignedTasks = [],
+  taskCompletions = [],
+  interactive = false,
+  completingKey = null,
+  onCompleteTask = null,
 }) {
   const version = Number(taskAllocationVersion) || 0;
+  const completionMap = new Map();
+  if (Array.isArray(taskCompletions)) {
+    taskCompletions.forEach((tc) => {
+      const cid = tc.ChildId ?? tc.childId ?? 0;
+      const tid = String(tc.TaskId ?? tc.taskId ?? '').toLowerCase();
+      if (tid) completionMap.set(`${cid}|${tid}`, tc);
+    });
+  }
 
   if (version === 2) {
     const childMap = new Map();
@@ -76,25 +88,67 @@ export default function AssignedTasksCard({
                   <p className={styles.childTaskQuiet}>No tasks requested for this child.</p>
                 ) : (
                   <ul className={styles.assignedTasksList}>
-                    {entry.tasks.map((task) => (
-                      <li key={task.id} className={styles.assignedTaskRow}>
-                        <span className={styles.assignedTaskCheck} aria-hidden="true">
-                          <svg
-                            width="13"
-                            height="13"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="3"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                          >
-                            <polyline points="20 6 9 17 4 12" />
-                          </svg>
-                        </span>
-                        <span className={styles.assignedTaskText}>{task.label}</span>
-                      </li>
-                    ))}
+                    {entry.tasks.map((task) => {
+                      const comp = completionMap.get(`${entry.childId}|${String(task.id).toLowerCase()}`);
+                      const isDone = Boolean(comp);
+                      const key = `${entry.childId}|${task.id}`;
+                      const isBusy = completingKey === key;
+                      return (
+                        <li key={task.id} className={styles.assignedTaskRow} style={{ justifyContent: 'space-between', gap: '8px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                            <span className={styles.assignedTaskCheck} aria-hidden="true">
+                              <svg
+                                width="13"
+                                height="13"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="3"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              >
+                                <polyline points="20 6 9 17 4 12" />
+                              </svg>
+                            </span>
+                            <span className={styles.assignedTaskText}>{task.label}</span>
+                          </div>
+                          {isDone ? (
+                            <span
+                              style={{
+                                fontSize: '11px',
+                                fontWeight: 700,
+                                color: '#15803d',
+                                background: 'rgba(34, 197, 94, 0.14)',
+                                padding: '2px 8px',
+                                borderRadius: '999px',
+                                flexShrink: 0,
+                              }}
+                            >
+                              Completed
+                            </span>
+                          ) : interactive && typeof onCompleteTask === 'function' ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => onCompleteTask(entry.childId, task.id)}
+                              style={{
+                                fontSize: '11px',
+                                fontWeight: 700,
+                                padding: '4px 10px',
+                                borderRadius: '8px',
+                                border: 'none',
+                                background: 'var(--color-primary, #2563eb)',
+                                color: '#fff',
+                                cursor: isBusy ? 'not-allowed' : 'pointer',
+                                flexShrink: 0,
+                              }}
+                            >
+                              {isBusy ? 'Saving...' : 'Mark Done'}
+                            </button>
+                          ) : null}
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>

@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using WebApplication2.DTOs;
 
@@ -57,5 +57,21 @@ namespace WebApplication2.Services.Interfaces
         /// Returns the updated JobDetailsResultDto.
         /// </summary>
         JobDetailsResultDto RemoveChildTasks(int jobId, int parentId, int childId);
+
+        /// <summary>
+        /// Returns true if the given parent is the job owner or an active
+        /// ChildGuardian for any child in the booking.
+        /// </summary>
+        bool CanParentAccessJob(int jobId, int parentId);
+
+        // Workstream C: Controlled booking time extensions
+        List<JobExtensionRequestDto> GetJobExtensions(int jobId, int currentUserId, string currentRole);
+        JobExtensionRequestDto RequestJobExtension(int jobId, int additionalMinutes, int currentUserId, string currentRole);
+        JobExtensionRequestDto AcceptJobExtension(int jobId, int extensionId, int currentUserId, string currentRole);
+        JobExtensionRequestDto RejectJobExtension(int jobId, int extensionId, string reason, int currentUserId, string currentRole);
+
+        // Workstream A (Phase 3): Babysitter task completion
+        JobDetailsResultDto GetJobTasksForParticipant(int jobId, int currentUserId, string currentRole);
+        JobTaskCompletionDto CompleteJobTask(int jobId, int childId, string taskId, int currentSitterId, string currentRole);
     }
 }

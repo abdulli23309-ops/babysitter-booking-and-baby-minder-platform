@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Web;
 using System.Web.Hosting;
@@ -18,6 +18,44 @@ namespace WebApplication2.Services.Implementations
         public ImageService(Func<string, string> mapPath)
         {
             _mapPath = mapPath ?? DefaultMapPath;
+        }
+
+        private static bool IsStockDefaultFilename(string filename)
+        {
+            if (string.IsNullOrWhiteSpace(filename)) return true;
+            var lower = filename.Trim().ToLowerInvariant();
+            if (lower == "default.jpg" ||
+                lower == "default_parent.jpg" ||
+                lower == "default_parent.jpg.jpg" ||
+                lower == "default_sitter.jpg" ||
+                lower == "default_sitters.jpg" ||
+                lower == "default_child.jpg" ||
+                lower == "default_childrens.jpg.jpg" ||
+                lower == "sitter1.jpg" ||
+                lower == "sitter2.jpg" ||
+                lower == "sitter3.jpg" ||
+                lower == "parent1.jpg" ||
+                lower == "parent2.jpg" ||
+                lower == "parent3.jpg" ||
+                lower == "parent4.jpg" ||
+                lower == "baby1.jpg" ||
+                lower == "baby2.jpg" ||
+                lower == "baby3.jpg" ||
+                lower == "baby4.jpg" ||
+                lower == "baby_default.jpg")
+            {
+                return true;
+            }
+
+            return lower.Contains("default_parent") ||
+                   lower.Contains("default_sitter") ||
+                   lower.Contains("defaultsitter") ||
+                   lower.Contains("default_sitters") ||
+                   lower.Contains("default_child") ||
+                   lower.Contains("baby_default") ||
+                   lower.Contains("default-avatar") ||
+                   lower.Contains("eidsst") ||
+                   lower.Contains("eidparent");
         }
 
         private static string DefaultMapPath(string virtualPath)
@@ -41,44 +79,37 @@ namespace WebApplication2.Services.Implementations
                 return new ImageFileResult { IsValid = false };
             }
 
+            // Reject known stock/default human placeholder filenames so clients render initials instead.
+            if (IsStockDefaultFilename(filename))
+            {
+                return new ImageFileResult { IsValid = true, Exists = false };
+            }
+
             // Determine folder based on type using a normal switch
             string folder;
-            string defaultFallback;
             switch (type?.Trim().ToLowerInvariant())
             {
                 case "parents":
                     folder = "~/Images/Parents/";
-                    defaultFallback = "~/Images/Parents/default_parent.jpg";
                     break;
                 case "sitters":
                     folder = "~/Images/Sitters/";
-                    defaultFallback = "~/Images/Sitters/default_sitter.jpg";
                     break;
                 case "children":
                 case "childrens":
                     folder = "~/Images/Children/";
-                    defaultFallback = "~/Images/Children/default_child.jpg";
                     break;
                 default:
                     folder = "~/Images/";
-                    defaultFallback = "~/Images/default.jpg";
                     break;
             }
 
             string path = _mapPath(folder + filename);
 
-            // If the requested image does not exist, fallback to folder default, then root default
+            // Never substitute another person's stock/default photograph when a file is missing.
             if (!File.Exists(path))
             {
-                path = _mapPath(defaultFallback);
-                if (!File.Exists(path))
-                {
-                    path = _mapPath("~/Images/default.jpg");
-                    if (!File.Exists(path))
-                    {
-                        return new ImageFileResult { IsValid = true, Exists = false };
-                    }
-                }
+                return new ImageFileResult { IsValid = true, Exists = false };
             }
 
             string ext = Path.GetExtension(path)?.ToLowerInvariant();

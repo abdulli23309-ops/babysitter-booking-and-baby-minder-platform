@@ -15,7 +15,10 @@ body {
   padding: 0;
   min-height: 100vh;
   min-height: 100dvh;
-  background: var(--app-body-bg, #EAF0F8);
+  background: var(--app-shell-bg, var(--gradient-auth-pastel, linear-gradient(160deg, #FBD5E5 0%, #E6DCF5 45%, #CCE6FF 100%)));
+  background-attachment: fixed;
+  background-repeat: no-repeat;
+  background-size: cover;
   display: flex;
   justify-content: center;
   align-items: flex-start;
@@ -32,12 +35,13 @@ body {
   margin: 0 auto;
   position: relative;
   background: var(--app-shell-bg, var(--gradient-auth-pastel, linear-gradient(160deg, #FBD5E5 0%, #E6DCF5 45%, #CCE6FF 100%)));
-  background-attachment: fixed;
+  background-repeat: no-repeat;
+  background-size: cover;
   box-shadow: 0 0 50px rgba(0, 0, 0, 0.08);
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 /* Glassmorphic card utility */

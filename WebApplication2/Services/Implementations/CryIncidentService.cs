@@ -237,18 +237,6 @@ namespace WebApplication2.Services.Implementations
                     jobId, childId, sessionId.Value);
                 if (existing != null)
                 {
-                    // Ensure the family escalation exists and is mapped for this active incident
-                    try
-                    {
-                        using (var escalationService = new CryEscalationService(_db, ownsContext: false))
-                        {
-                            escalationService.TriggerCryEscalation(childId, jobId, existing.Id, currentUserId);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Trace.TraceWarning("CryIncidentService: family escalation trigger for reused incident: {0}", ex.Message);
-                    }
                     return ToDto(existing, reused: true);
                 }
 
@@ -427,6 +415,14 @@ namespace WebApplication2.Services.Implementations
             if (rows == 0)
                 throw new MonitoringAccessException(MonitoringDenial.IncidentNotFound); // resolved/cancelled meanwhile
 
+            if (nextDueUtc.HasValue)
+            {
+                _db.Database.ExecuteSqlCommand(
+                    "UPDATE CryEscalationState SET StageDueAtUtc = @p0, UpdatedAtUtc = @p1 " +
+                    "WHERE Alert_ID = @p2 AND IsDeleted = 0 AND Status = 'Escalating' AND StageDueAtUtc < @p0",
+                    nextDueUtc.Value, nowUtc, incident.Id);
+            }
+
             WriteAudit(incident.Id, jobId, childId, "SitterGoingToChild", currentUserId, RoleName(currentRole),
                 "{\"stage\":" + nextStage + ",\"postponedSeconds\":" + SitterResponsePostponeSeconds + "}");
 
@@ -488,6 +484,12 @@ namespace WebApplication2.Services.Implementations
                 "       AcknowledgedByUserId = ISNULL(AcknowledgedByUserId, @p3) " +
                 "WHERE Id = @p4 AND IsDeleted = 0 AND Status IN ('Open','Acknowledged')",
                 StatusResolved, nowUtc, ResponseWithChild, currentUserId, incident.Id);
+
+            _db.Database.ExecuteSqlCommand(
+                "UPDATE CryEscalationState SET Status = 'Resolved', IsFallbackActive = 0, UpdatedAtUtc = @p0 " +
+                "WHERE (Alert_ID = @p1 OR (Job_ID = @p2 AND Child_ID = @p3)) AND IsDeleted = 0 " +
+                "AND Status IN ('Escalating', 'UnacknowledgedFallback')",
+                nowUtc, incident.Id, jobId, childId);
 
             WriteAudit(incident.Id, jobId, childId, "IncidentResolved", currentUserId, RoleName(currentRole),
                 "{\"stage\":" + incident.EscalationStage + "}");

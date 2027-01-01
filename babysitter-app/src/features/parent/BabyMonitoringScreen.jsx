@@ -547,6 +547,33 @@ export default function BabyMonitoringScreen() {
             onTransportChange={setTransport}
           />
         </div>
+        {scope.childId && (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '10px' }}>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await API.triggerManualSoothingPlayback(scope.childId);
+                  toast?.showToast?.('Soothing media playback triggered on the nursery device.', 'success');
+                } catch (err) {
+                  toast?.showToast?.(err?.message || 'Could not trigger soothing media playback.', 'error');
+                }
+              }}
+              style={{
+                padding: '8px 14px',
+                borderRadius: '10px',
+                border: '1px solid var(--color-border, #d1d5db)',
+                background: 'var(--color-surface)',
+                color: 'var(--color-text)',
+                fontSize: '12px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Play Soothing Media on Nursery Device
+            </button>
+          </div>
+        )}
       </section>
 
       {/* D. Booking Session Monitoring */}

@@ -77,9 +77,51 @@ namespace WebApplication2.Services.Implementations
         }
 
         /// <summary>
+        private static bool HasValidGeoCoordinates(double? latitude, double? longitude)
+        {
+            if (!latitude.HasValue && !longitude.HasValue)
+                return false;
+
+            if (!latitude.HasValue || !longitude.HasValue)
+                return false;
+
+            double lat = latitude.Value;
+            double lng = longitude.Value;
+            if (double.IsNaN(lat) || double.IsInfinity(lat) || lat < -90.0 || lat > 90.0)
+                throw new ArgumentException("Latitude must be a valid number between -90 and 90.");
+            if (double.IsNaN(lng) || double.IsInfinity(lng) || lng < -180.0 || lng > 180.0)
+                throw new ArgumentException("Longitude must be a valid number between -180 and 180.");
+
+            return true;
+        }
+
+        /// <summary>
+        /// Enforces the sitter's authoritative work-area radius using the same
+        /// Haversine calculation and inclusive boundary (distance &lt;= radius)
+        /// as MatchingService.SearchSitters. Never trusts client-provided
+        /// distance or radius values.
+        /// </summary>
+        private void ValidateBookingGeoRadius(Babysitter sitter, double parentLat, double parentLng)
+        {
+            var wa = SitterWorkAreaHelper.GetWorkArea(_db, sitter.Sitter_ID);
+            if (wa != null && wa.HasWorkArea && wa.Latitude.HasValue && wa.Longitude.HasValue && wa.RadiusKm.HasValue)
+            {
+                double distanceKm = GeoHelper.HaversineDistanceKm(
+                    parentLat, parentLng, wa.Latitude.Value, wa.Longitude.Value);
+                if (distanceKm > wa.RadiusKm.Value)
+                {
+                    throw new InvalidOperationException(
+                        $"Your selected location is {distanceKm:F1} km away, which is outside {sitter.FullName}'s service radius of {wa.RadiusKm.Value:F1} km.");
+                }
+            }
+        }
+
         /// <summary>
         /// Revalidates availability for every occurrence in a recurring series before
         /// any materialization occurs. Delegates to IBookingConsistency/IAvailabilityEvaluator.
+        /// When geographic coordinates are present, matches MatchingService parity by
+        /// enforcing the sitter's authoritative work-area radius instead of strict
+        /// recurring-rule city substring matching.
         /// </summary>
         private void ValidateSeriesAvailability(
             CreateJobDto dto, Babysitter sitter, DateTime seriesStart, DateTime seriesEnd,
@@ -94,6 +136,12 @@ namespace WebApplication2.Services.Implementations
                 }
             }
 
+            bool hasGeo = HasValidGeoCoordinates(dto.Latitude, dto.Longitude);
+            if (hasGeo)
+            {
+                ValidateBookingGeoRadius(sitter, dto.Latitude.Value, dto.Longitude.Value);
+            }
+
             _consistency.ValidateSeriesAvailability(
                 sitter.Sitter_ID,
                 seriesStart,
@@ -102,7 +150,7 @@ namespace WebApplication2.Services.Implementations
                 startTime,
                 endTime,
                 requiredSlotIds,
-                dto.City);
+                hasGeo ? null : dto.City);
         }
 
         /// <summary>
@@ -116,18 +164,27 @@ namespace WebApplication2.Services.Implementations
 
         /// <summary>
         /// Validates availability for a single-day booking. Delegates to IBookingConsistency/IAvailabilityEvaluator.
+        /// When geographic coordinates are present, matches MatchingService parity by
+        /// enforcing the sitter's authoritative work-area radius instead of strict
+        /// recurring-rule city substring matching.
         /// </summary>
         private void ValidateSingleDayAvailability(
             CreateJobDto dto, Babysitter sitter, DateTime seriesStart,
             TimeSpan startTime, TimeSpan endTime, List<int> requiredSlotIds)
         {
+            bool hasGeo = HasValidGeoCoordinates(dto.Latitude, dto.Longitude);
+            if (hasGeo)
+            {
+                ValidateBookingGeoRadius(sitter, dto.Latitude.Value, dto.Longitude.Value);
+            }
+
             _consistency.ValidateSingleDayAvailability(
                 sitter.Sitter_ID,
                 seriesStart,
                 startTime,
                 endTime,
                 requiredSlotIds,
-                dto.City);
+                hasGeo ? null : dto.City);
         }
 
         /// Phase 8c — total Payment across COMPLETED days in a series.
@@ -187,7 +244,7 @@ namespace WebApplication2.Services.Implementations
             var j = _db.Jobs.FirstOrDefault(x => x.Job_ID == jobId && !x.IsDeleted);
             if (j == null) return null;
 
-            if (j.Parent_ID != parentId)
+            if (!GuardianAccessHelper.ParentCanAccessJob(_db, parentId, j))
                 throw new UnauthorizedAccessException("Access denied: you do not own this job.");
 
             return GetJobDetails(jobId);
@@ -204,7 +261,7 @@ namespace WebApplication2.Services.Implementations
             var j = _db.Jobs.FirstOrDefault(x => x.Job_ID == jobId && !x.IsDeleted);
             if (j == null) throw new KeyNotFoundException("Job not found.");
 
-            if (j.Parent_ID != parentId)
+            if (!GuardianAccessHelper.ParentCanAccessJob(_db, parentId, j))
                 throw new UnauthorizedAccessException("Access denied: you do not own this job.");
 
             string status = j.Status ?? string.Empty;
@@ -422,29 +479,64 @@ namespace WebApplication2.Services.Implementations
                     "Please choose another sitter.");
             }
 
-            // 1. Get sitter's hourly rate (must be active)
+            // 1. Get sitter's hourly rate (must be active & not paused)
             var sitter = _db.Babysitters.FirstOrDefault(s => s.Sitter_ID == dto.SitterId && !s.IsDeleted);
             if (sitter == null)
                 throw new InvalidOperationException("Sitter not found or inactive.");
+            if (SitterEligibilityHelper.IsSitterPaused(sitter.AvailabilityStatus))
+                throw new InvalidOperationException("This babysitter has paused their availability and is not accepting new bookings.");
+            if (ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, dto.ParentId, dto.SitterId))
+                throw new InvalidOperationException("You have blocked this babysitter and cannot create a booking with them.");
 
-            // 2. Determine which children to book for
+            // Workstream A: Backend eligibility re-validation before creating booking
+            if (dto.MinAge.HasValue || dto.MaxAge.HasValue || !string.IsNullOrWhiteSpace(dto.PreferredGender))
+            {
+                string sitterGender = SitterEligibilityHelper.GetSitterGender(_db, sitter.Sitter_ID);
+                if (!SitterEligibilityHelper.MatchesEligibility(
+                    sitter.DOB, sitterGender, dto.MinAge, dto.MaxAge, dto.PreferredGender, out string eligReason))
+                {
+                    throw new InvalidOperationException(eligReason);
+                }
+            }
+
+            // 2. Determine which children to book for (primary parent OR linked ChildGuardian)
+            var accessibleChildIds = GuardianAccessHelper.GetBookingAuthorizedChildIds(_db, dto.ParentId);
             List<int> childIdsToBook;
             if (dto.IsForAllChildren && dto.AllChildIds != null && dto.AllChildIds.Count > 0)
             {
+                var distinctReqIds = dto.AllChildIds.Where(id => id > 0).Distinct().ToList();
                 var validChildren = _db.Children
-                    .Where(c => dto.AllChildIds.Contains(c.Child_ID) && c.Parent_ID == dto.ParentId && !c.IsDeleted)
+                    .Where(c => distinctReqIds.Contains(c.Child_ID) && !c.IsDeleted)
                     .Select(c => c.Child_ID)
+                    .ToList()
+                    .Where(id => accessibleChildIds.Contains(id))
                     .ToList();
-                if (validChildren.Count == 0)
-                    throw new InvalidOperationException("No valid children found for this parent.");
+                if (validChildren.Count == 0 || validChildren.Count != distinctReqIds.Count)
+                    throw new InvalidOperationException("One or more selected children were not found or are not accessible to this parent.");
                 childIdsToBook = validChildren;
             }
             else
             {
-                var child = _db.Children.FirstOrDefault(c => c.Child_ID == dto.ChildId && c.Parent_ID == dto.ParentId && !c.IsDeleted);
-                if (child == null)
+                var child = _db.Children.FirstOrDefault(c => c.Child_ID == dto.ChildId && !c.IsDeleted);
+                if (child == null || !accessibleChildIds.Contains(child.Child_ID))
                     throw new InvalidOperationException("Child not found or inactive.");
                 childIdsToBook = new List<int> { dto.ChildId };
+            }
+
+            // Phase 5A (B1-B7): Validate each child's age (as of requested service date) and gender
+            // against the babysitter's configured child preferences before any DB mutation.
+            if (dto.SelectedOccurrences != null && dto.SelectedOccurrences.Count > 0)
+            {
+                foreach (var occ in dto.SelectedOccurrences)
+                {
+                    if (occ != null && occ.Date != default(DateTime))
+                        ChildEligibilityHelper.ValidateChildrenForSitter(_db, dto.SitterId, childIdsToBook, occ.Date.Date);
+                }
+            }
+            else
+            {
+                DateTime serviceDateForElig = dto.StartDate != default(DateTime) ? dto.StartDate.Date : DateTime.Today;
+                ChildEligibilityHelper.ValidateChildrenForSitter(_db, dto.SitterId, childIdsToBook, serviceDateForElig);
             }
 
             // Phase 2A — Pre-mutation validation of task allocations against the
@@ -675,6 +767,14 @@ namespace WebApplication2.Services.Implementations
                 throw new InvalidOperationException(
                     $"This schedule would create {occCount} bookings (limit {ceiling}). " +
                     "Reduce the number of weekdays per week or shorten the end date.");
+
+            // Phase 5A remediation: validate child eligibility across EVERY generated occurrence date
+            // in the recurring series before any DB write.
+            for (var occDate = seriesStart; occDate <= seriesEnd; occDate = occDate.AddDays(1))
+            {
+                if (wantedDays.Contains(occDate.DayOfWeek))
+                    ChildEligibilityHelper.ValidateChildrenForSitter(_db, dto.SitterId, childIdsToBook, occDate);
+            }
 
             // No contract span limit: the mandatory end date is the business boundary.
             // Occurrence count is capped by MaxSeriesOccurrences (checked above); no
@@ -998,8 +1098,9 @@ namespace WebApplication2.Services.Implementations
 
             ExpireStaleJobs(parentId: parentId);
 
+            var accessibleJobIds = GuardianAccessHelper.GetAccessibleJobIds(_db, parentId);
             var rawJobs = _db.Jobs
-                .Where(j => j.Parent_ID == parentId && !j.IsDeleted)
+                .Where(j => (j.Parent_ID == parentId || accessibleJobIds.Contains(j.Job_ID)) && !j.IsDeleted)
                 .Select(j => new
                 {
                     j.Job_ID,
@@ -1121,7 +1222,7 @@ namespace WebApplication2.Services.Implementations
             var currentUserId = ClaimsPrincipalHelper.GetUserId();
             var currentRole = ClaimsPrincipalHelper.GetRole();
 
-            bool isParentOwner = (currentRole == UserRole.Parent.ToDisplayString() && j.Parent_ID == currentUserId);
+            bool isParentOwner = (currentRole == UserRole.Parent.ToDisplayString() && GuardianAccessHelper.ParentCanAccessJob(_db, currentUserId, j));
             bool isAssignedSitter = (currentRole == UserRole.Sitter.ToDisplayString() && j.AssignedSitter_ID == currentUserId);
 
             // An invited sitter (JobInvitation status 'Invited' or 'Accepted') must be able
@@ -1270,6 +1371,27 @@ namespace WebApplication2.Services.Implementations
             dto.SeriesEndDate = series.EndDate;
             dto.SeriesDays = series.Days;
 
+            var crySummary = ComputeJobCrySummary(_db, j, dto.Children);
+            dto.CryCount = crySummary.Total;
+            dto.ChildCryCounts = crySummary.PerChild;
+
+            // Workstream C: populate accepted extension minutes, effective end time, and pending/latest extension
+            var extRows = JobExtensionHelper.LoadExtensionRows(_db, j.Job_ID);
+            dto.ExtendedMinutes = extRows
+                .Where(x => string.Equals(x.Status, "Accepted", StringComparison.OrdinalIgnoreCase))
+                .Sum(x => x.AdditionalMinutes);
+            dto.PendingExtension = extRows.FirstOrDefault(x => string.Equals(x.Status, "Pending", StringComparison.OrdinalIgnoreCase));
+            dto.LatestExtension = extRows.FirstOrDefault();
+            if (dto.SlotTimes != null && dto.SlotTimes.Any(st => st.EndTime.HasValue))
+            {
+                var baseEnd = dto.SlotTimes.Where(st => st.EndTime.HasValue).Max(st => st.EndTime.Value);
+                var effective = j.JobDate.Date.Add(baseEnd).AddMinutes(dto.ExtendedMinutes);
+                dto.EffectiveEndTime = effective.TimeOfDay.ToString(@"hh\:mm\:ss");
+            }
+
+            // Workstream A (Phase 3): populate babysitter task completions
+            dto.TaskCompletions = JobTaskCompletionHelper.LoadCompletionsForJob(_db, j.Job_ID);
+
             return dto;
         }
 
@@ -1315,7 +1437,9 @@ namespace WebApplication2.Services.Implementations
                     // Revalidate: each job against existing assignments
                     foreach (var job in jobs)
                     {
-                        helper.ValidateJobAvailability(sitterId, job.JobDate, batchSlotsByJob[job.Job_ID], job.City);
+                        if (job.Parent_ID.HasValue && ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, job.Parent_ID.Value, sitterId))
+                            throw new InvalidOperationException("You cannot confirm a booking with a parent who has blocked you.");
+                        helper.ValidateJobAvailability(sitterId, job.JobDate, batchSlotsByJob[job.Job_ID], job.City, geoSourceJobId: job.Job_ID);
 
                         // Check series-wide conflicts for siblings not in this batch
                         if (job.JobSeries_ID.HasValue)
@@ -1354,6 +1478,7 @@ namespace WebApplication2.Services.Implementations
                     // Assign all requested jobs
                     foreach (var job in jobs)
                     {
+                        ChildEligibilityHelper.ValidateChildrenForSitter(_db, sitterId, ChildEligibilityHelper.GetJobChildIds(_db, job), job.JobDate);
                         job.AssignedSitter_ID = sitterId;
                         job.Status = JobStatus.Assigned.ToDisplayString();
                     }
@@ -1410,13 +1535,18 @@ namespace WebApplication2.Services.Implementations
                     if (job.AssignedSitter_ID != null || job.Status != JobStatus.Open.ToDisplayString())
                         throw new InvalidOperationException("Job is no longer open.");
 
+                    if (job.Parent_ID.HasValue && ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, job.Parent_ID.Value, sitterId))
+                        throw new InvalidOperationException("You cannot confirm a booking with a parent who has blocked you.");
+
+                    ChildEligibilityHelper.ValidateChildrenForSitter(_db, sitterId, ChildEligibilityHelper.GetJobChildIds(_db, job), job.JobDate);
+
                     // Revalidate conflict after lock
                     var jobSlots = _db.JobTimeSlots
                         .Where(js => js.Job_ID == job.Job_ID && js.Slot_ID.HasValue)
                         .Select(js => js.Slot_ID.Value)
                         .ToList();
 
-                    helper.ValidateJobAvailability(sitterId, job.JobDate, jobSlots, job.City);
+                    helper.ValidateJobAvailability(sitterId, job.JobDate, jobSlots, job.City, geoSourceJobId: job.Job_ID);
 
                     // Check series-wide conflicts if this is a series job
                     if (job.JobSeries_ID.HasValue)
@@ -1464,7 +1594,7 @@ namespace WebApplication2.Services.Implementations
             if (job == null)
                 throw new KeyNotFoundException("Job not found.");
 
-            bool allowed = (currentRole == UserRole.Parent.ToDisplayString() && job.Parent_ID == currentUserId)
+            bool allowed = (currentRole == UserRole.Parent.ToDisplayString() && GuardianAccessHelper.ParentCanAccessJob(_db, currentUserId, job))
                         || (currentRole == UserRole.Sitter.ToDisplayString() && job.AssignedSitter_ID == currentUserId);
             if (!allowed)
                 throw new UnauthorizedAccessException("Access denied: only the job's parent or assigned sitter can update its status.");
@@ -1503,7 +1633,7 @@ namespace WebApplication2.Services.Implementations
                 bool isSitter = currentRole == UserRole.Sitter.ToDisplayString()
                     && job.AssignedSitter_ID == currentUserId;
                 bool isParent = currentRole == UserRole.Parent.ToDisplayString()
-                    && job.Parent_ID == currentUserId;
+                    && GuardianAccessHelper.ParentCanAccessJob(_db, currentUserId, job);
                 if (!isSitter && !isParent)
                 {
                     throw new UnauthorizedAccessException(
@@ -2234,7 +2364,8 @@ namespace WebApplication2.Services.Implementations
             }
             else if (currentRole == parentRole)
             {
-                query = query.Where(j => j.Parent_ID == currentUserId);
+                var accessibleJobIds = GuardianAccessHelper.GetAccessibleJobIds(_db, currentUserId);
+                query = query.Where(j => j.Parent_ID == currentUserId || accessibleJobIds.Contains(j.Job_ID));
             }
             else
             {
@@ -2324,6 +2455,20 @@ namespace WebApplication2.Services.Implementations
             string parentName = (job.Parent != null && !job.Parent.IsDeleted) ? job.Parent.FullName : "Deactivated Parent";
             string childName = (job.Child != null && !job.Child.IsDeleted) ? job.Child.ChildName : "Unknown Child";
 
+            var activeExtRows = JobExtensionHelper.LoadExtensionRows(_db, job.Job_ID);
+            int activeExtMin = activeExtRows
+                .Where(x => string.Equals(x.Status, "Accepted", StringComparison.OrdinalIgnoreCase))
+                .Sum(x => x.AdditionalMinutes);
+            string activeEffectiveEnd = null;
+            if (slotTimes != null && slotTimes.Any(st => st.EndTime.HasValue))
+            {
+                var baseEnd = slotTimes.Where(st => st.EndTime.HasValue).Max(st => st.EndTime.Value);
+                activeEffectiveEnd = job.JobDate.Date.Add(baseEnd).AddMinutes(activeExtMin).TimeOfDay.ToString(@"hh\:mm\:ss");
+            }
+
+            var activeChildren = GetJobChildren(job.Job_ID);
+            var activeCrySummary = ComputeJobCrySummary(_db, job, activeChildren);
+
             return new ActiveJobResultDto
             {
                 Job_ID = job.Job_ID,
@@ -2356,7 +2501,12 @@ namespace WebApplication2.Services.Implementations
                 SitterPhone = (job.Babysitter != null && !job.Babysitter.IsDeleted) ? job.Babysitter.PhoneNumber : null,
                 SitterRating = sitterRating,
                 SlotTimes = slotTimes,
-                SlotIds = slotIds
+                SlotIds = slotIds,
+                ExtendedMinutes = activeExtMin,
+                EffectiveEndTime = activeEffectiveEnd,
+                PendingExtension = activeExtRows.FirstOrDefault(x => string.Equals(x.Status, "Pending", StringComparison.OrdinalIgnoreCase)),
+                CryCount = activeCrySummary.Total,
+                ChildCryCounts = activeCrySummary.PerChild
             };
         }
 
@@ -2424,7 +2574,7 @@ namespace WebApplication2.Services.Implementations
 
             bool isParent = string.Equals(currentRole, "Parent",
                               StringComparison.OrdinalIgnoreCase)
-                && seriesJobs.Any(j => j.Parent_ID == currentUserId);
+                && seriesJobs.Any(j => GuardianAccessHelper.ParentCanAccessJob(_db, currentUserId, j));
 
             // Assigned sitter covers the normal case.
             bool isSitter = string.Equals(currentRole, "Sitter",
@@ -2523,7 +2673,7 @@ namespace WebApplication2.Services.Implementations
                 throw new InvalidOperationException("This job is not part of a series.");
 
             bool isParent = currentRole == UserRole.Parent.ToDisplayString()
-                            && anchor.Parent_ID == currentUserId;
+                            && GuardianAccessHelper.ParentCanAccessJob(_db, currentUserId, anchor);
             bool isSitter = currentRole == UserRole.Sitter.ToDisplayString()
                             && anchor.AssignedSitter_ID == currentUserId;
             if (!isParent && !isSitter)
@@ -2743,13 +2893,20 @@ namespace WebApplication2.Services.Implementations
                         throw new InvalidOperationException("Unable to acquire booking lock due to concurrent activity. Please try again.");
 
                     // Revalidate every selected occurrence (slot-level availability + no confirmed booking conflict)
+                    bool hasGeoOccurrences = HasValidGeoCoordinates(dto.Latitude, dto.Longitude);
+                    if (hasGeoOccurrences)
+                    {
+                        ValidateBookingGeoRadius(sitter, dto.Latitude.Value, dto.Longitude.Value);
+                    }
+                    string occCityFilter = hasGeoOccurrences ? null : dto.City;
+
                     foreach (var occ in groupedOccurrences)
                     {
                         var occSlots = occ.SlotIds.Select(id => slotMap[id]).ToList();
                         var minStart = occSlots.Min(s => s.StartTime.Value);
                         var maxEnd = occSlots.Max(s => s.EndTime.Value);
                         _consistency.ValidateSingleDayAvailability(
-                            sitter.Sitter_ID, occ.Date, minStart, maxEnd, occ.SlotIds, dto.City);
+                            sitter.Sitter_ID, occ.Date, minStart, maxEnd, occ.SlotIds, occCityFilter);
                     }
 
                     int totalOcc = groupedOccurrences.Count;
@@ -2897,7 +3054,7 @@ namespace WebApplication2.Services.Implementations
 
                 foreach (var job in jobs)
                 {
-                    if (job.Parent_ID != currentParentId)
+                    if (!GuardianAccessHelper.ParentCanAccessJob(_db, currentParentId, job))
                         throw new UnauthorizedAccessException("You can only cancel your own pending requests.");
 
                     if (!string.Equals(job.Status, JobStatus.Open.ToDisplayString(), StringComparison.OrdinalIgnoreCase)
@@ -2920,9 +3077,8 @@ namespace WebApplication2.Services.Implementations
                 string idCsv = string.Join(",", distinctIds);
                 _db.Database.ExecuteSqlCommand(
                     "UPDATE Job SET Status = 'Cancelled', CancelledAt = GETUTCDATE(), CancellationReason = @p0 " +
-                    "WHERE Job_ID IN (" + idCsv + ") AND Parent_ID = @p1 AND Status = 'Open' AND IsDeleted = 0",
-                    new SqlParameter("@p0", SqlDbType.NVarChar, 500) { Value = reason },
-                    new SqlParameter("@p1", SqlDbType.Int) { Value = currentParentId });
+                    "WHERE Job_ID IN (" + idCsv + ") AND Status = 'Open' AND IsDeleted = 0",
+                    new SqlParameter("@p0", SqlDbType.NVarChar, 500) { Value = reason });
 
                 _db.Database.ExecuteSqlCommand(
                     "UPDATE JobInvitation SET Status = 'Cancelled', RespondedAt = SYSUTCDATETIME() " +
@@ -2932,6 +3088,105 @@ namespace WebApplication2.Services.Implementations
             }
 
             return ($"Cancelled {distinctIds.Count} selected pending request(s).", distinctIds.Count);
+        }
+
+        public bool CanParentAccessJob(int jobId, int parentId)
+        {
+            return GuardianAccessHelper.ParentCanAccessJobId(_db, parentId, jobId);
+        }
+
+        public List<JobExtensionRequestDto> GetJobExtensions(int jobId, int currentUserId, string currentRole)
+        {
+            return JobExtensionHelper.GetExtensionsForJob(_db, jobId, currentUserId, currentRole);
+        }
+
+        private sealed class CryAlertRow
+        {
+            public int? Child_ID { get; set; }
+            public int? MonitorSession_ID { get; set; }
+            public DateTime CreatedAt { get; set; }
+        }
+
+        private static (int Total, List<ChildCryCountDto> PerChild) ComputeJobCrySummary(
+            BabySitterBooking_and_BabyMinderEntities db,
+            Job job,
+            List<JobChildDTO> jobChildren)
+        {
+            var perChild = new List<ChildCryCountDto>();
+            if (db == null || job == null)
+                return (0, perChild);
+
+            var childList = jobChildren ?? new List<JobChildDTO>();
+            var allowedChildIds = new HashSet<int>(childList.Select(c => c.Child_ID));
+            if (job.Child_ID.HasValue && job.Child_ID.Value > 0)
+                allowedChildIds.Add(job.Child_ID.Value);
+
+            var validSessionIds = new HashSet<int>(
+                db.Database.SqlQuery<int>(
+                    "SELECT MonitorSession_ID FROM dbo.MonitorSession WHERE Job_ID = @p0 AND IsDeleted = 0",
+                    job.Job_ID).ToList());
+
+            var alerts = db.Database.SqlQuery<CryAlertRow>(
+                "SELECT Child_ID, MonitorSession_ID, CreatedAt FROM dbo.CryAlert WHERE JobId = @p0 AND IsDeleted = 0",
+                job.Job_ID).ToList();
+
+            var filtered = alerts.Where(a =>
+            {
+                if (a.Child_ID.HasValue && allowedChildIds.Count > 0 && !allowedChildIds.Contains(a.Child_ID.Value))
+                    return false;
+
+                if (a.MonitorSession_ID.HasValue)
+                {
+                    if (!validSessionIds.Contains(a.MonitorSession_ID.Value))
+                        return false;
+                }
+                else
+                {
+                    if (job.SessionStartedAt.HasValue && a.CreatedAt < job.SessionStartedAt.Value)
+                        return false;
+                    if (job.SessionEndedAt.HasValue && a.CreatedAt > job.SessionEndedAt.Value)
+                        return false;
+                }
+
+                return true;
+            }).ToList();
+
+            foreach (var c in childList)
+            {
+                perChild.Add(new ChildCryCountDto
+                {
+                    ChildId = c.Child_ID,
+                    ChildName = c.ChildName,
+                    CryCount = filtered.Count(a => a.Child_ID == c.Child_ID)
+                });
+            }
+
+            return (filtered.Count, perChild);
+        }
+
+        public JobExtensionRequestDto RequestJobExtension(int jobId, int additionalMinutes, int currentUserId, string currentRole)
+        {
+            return JobExtensionHelper.RequestExtension(_db, _notificationService, jobId, additionalMinutes, currentUserId, currentRole);
+        }
+
+        public JobExtensionRequestDto AcceptJobExtension(int jobId, int extensionId, int currentUserId, string currentRole)
+        {
+            return JobExtensionHelper.AcceptExtension(_db, _notificationService, jobId, extensionId, currentUserId, currentRole);
+        }
+
+        public JobExtensionRequestDto RejectJobExtension(int jobId, int extensionId, string reason, int currentUserId, string currentRole)
+        {
+            return JobExtensionHelper.RejectExtension(_db, _notificationService, jobId, extensionId, reason, currentUserId, currentRole);
+        }
+
+        public JobDetailsResultDto GetJobTasksForParticipant(int jobId, int currentUserId, string currentRole)
+        {
+            return JobTaskCompletionHelper.GetJobTasksForParticipant(_db, this, jobId, currentUserId, currentRole);
+        }
+
+        public JobTaskCompletionDto CompleteJobTask(int jobId, int childId, string taskId, int currentSitterId, string currentRole)
+        {
+            return JobTaskCompletionHelper.CompleteTask(_db, jobId, childId, taskId, currentSitterId, currentRole);
         }
 
         private static bool JobSeriesTableExists()

@@ -4,6 +4,7 @@ import BackButton from '../../components/ui/BackButton';
 import { useAuth } from '../auth/AuthContext';
 import { useToast } from '../../components/ui/ToastContext';
 import { API } from '../../services/api';
+import AlertOptOutCard from './AlertOptOutCard';
 import styles from './family-management.module.css';
 
 const INVITATION_RELATIONSHIPS = [
@@ -2254,6 +2255,10 @@ export default function FamilyManagementScreen() {
           </div>
         </div>
       )}
+
+      <div style={{ padding: '0 16px 16px' }}>
+        <AlertOptOutCard />
+      </div>
 
       <ParentBottomNav />
     </div>

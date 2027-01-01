@@ -73,6 +73,7 @@ export default function CompletedJobDetails() {
   const [job, setJob] = useState(passedJob ?? null);
   const [loading, setLoading] = useState(() => !passedJob && Boolean(numericJobId));
   const [jobReviews, setJobReviews] = useState([]);
+  const [paymentInfo, setPaymentInfo] = useState(null);
   const [searchParams] = useSearchParams();
   const wantsHistory = searchParams.get('series') === 'history';
   const [siblings, setSiblings] = useState([]);
@@ -181,6 +182,22 @@ export default function CompletedJobDetails() {
       }
     })();
 
+    return () => {
+      isMounted = false;
+    };
+  }, [activeJobId]);
+
+  useEffect(() => {
+    if (!activeJobId) return undefined;
+    let isMounted = true;
+    (async () => {
+      try {
+        const res = await API.getJobPaymentStatus(activeJobId);
+        if (isMounted) setPaymentInfo(res || null);
+      } catch {
+        if (isMounted) setPaymentInfo(null);
+      }
+    })();
     return () => {
       isMounted = false;
     };
@@ -470,6 +487,24 @@ export default function CompletedJobDetails() {
           })}
         </section>
           </>
+        )}
+
+        {paymentInfo?.Transaction && (
+          <section
+            aria-label="Simulated Payment Receipt"
+            style={{
+              margin: '12px 0',
+              padding: 14,
+              borderRadius: 14,
+              background: '#f0fdf4',
+              border: '1px solid #bbf7d0',
+              color: '#166534',
+              fontSize: 13,
+            }}
+          >
+            <strong>Simulated Payment Receipt:</strong> {paymentInfo.Transaction.ReferenceCode} •{' '}
+            PKR {Number(paymentInfo.Transaction.Amount ?? 0).toLocaleString()} ({paymentInfo.Transaction.PaymentMethod})
+          </section>
         )}
 
         {/* Phase 6.1: Session Feedback — the sitter's review and the parent's */}

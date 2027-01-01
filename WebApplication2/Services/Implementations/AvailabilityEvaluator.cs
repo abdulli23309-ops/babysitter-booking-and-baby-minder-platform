@@ -6,6 +6,7 @@ using System.Data.Entity;
 using System.Data.SqlClient;
 using System.Linq;
 using WebApplication2.DTOs;
+using WebApplication2.Infrastructure;
 using WebApplication2.Models;
 using WebApplication2.Services.Interfaces;
 
@@ -102,21 +103,66 @@ namespace WebApplication2.Services.Implementations
                 return result;
 
             var dateOnly = date.Date;
+            if (RecurringRulesForTest == null && ConcreteAvailabilitiesForTest == null
+                && SitterDayOffHelper.IsDateOff(_db, sitterId, dateOnly))
+            {
+                return result;
+            }
+
             var cityLower = string.IsNullOrWhiteSpace(city) ? null : city.Trim().ToLower();
 
+            // Additive one-time custom-date intervals (overridden only by global pause
+            // and SitterDayOff above). Combined as a UNION with active weekly recurring
+            // rules below — neither source overwrites or deletes the other.
+            List<TimeInterval> customIntervals = null;
+            if (RecurringRulesForTest == null && ConcreteAvailabilitiesForTest == null)
+            {
+                customIntervals = GetCustomDateIntervals(sitterId, dateOnly, cityLower);
+            }
+            bool hasCustom = customIntervals != null && customIntervals.Count > 0;
+
             // Governance check – only when feature is enabled
+            GovernanceResult governance = null;
             if (_featureEnabled)
             {
-                var governance = EvaluateGovernance(sitterId, dateOnly, cityLower);
-                if (governance != null && governance.GovernsDate)
+                governance = EvaluateGovernance(sitterId, dateOnly, cityLower);
+            }
+
+            if (governance != null && governance.GovernsDate)
+            {
+                var combinedIntervals = new List<TimeInterval>();
+                if (governance.Intervals != null && governance.Intervals.Count > 0)
+                    combinedIntervals.AddRange(governance.Intervals);
+                if (hasCustom)
+                    combinedIntervals.AddRange(customIntervals);
+
+                var merged = MergeIntervals(combinedIntervals);
+                var slotSet = new HashSet<int>(governance.Slots ?? new List<int>());
+                if (hasCustom)
                 {
-                    return new EffectiveAvailabilityResult
-                    {
-                        EffectiveSlotIds = governance.Slots,
-                        AvailableIntervals = governance.Intervals ?? new List<TimeInterval>(),
-                        Source = governance.Source
-                    };
+                    foreach (var sid in DeriveSlotsForIntervals(merged))
+                        slotSet.Add(sid);
                 }
+
+                return new EffectiveAvailabilityResult
+                {
+                    EffectiveSlotIds = slotSet.ToList(),
+                    AvailableIntervals = merged,
+                    Source = (governance.Intervals != null && governance.Intervals.Count > 0)
+                        ? governance.Source
+                        : (hasCustom ? AvailabilitySource.Concrete : governance.Source)
+                };
+            }
+
+            if (hasCustom)
+            {
+                var mergedCustom = MergeIntervals(customIntervals);
+                return new EffectiveAvailabilityResult
+                {
+                    EffectiveSlotIds = DeriveSlotsForIntervals(mergedCustom),
+                    AvailableIntervals = mergedCustom,
+                    Source = AvailabilitySource.Concrete
+                };
             }
 
             // Concrete availability fallback
@@ -351,6 +397,14 @@ namespace WebApplication2.Services.Implementations
                 .ToList();
             var slotMapBulk = allTimeSlotsBulk.ToDictionary(ts => ts.Slot_ID, ts => new TimeInterval(ts.StartTime.Value, ts.EndTime.Value));
 
+            var daysOffMap = (RecurringRulesForTest == null && ConcreteAvailabilitiesForTest == null)
+                ? SitterDayOffHelper.GetDaysOffMap(_db, sitterIds, dateMin, dateMax)
+                : new HashSet<(int SitterId, DateTime OffDate)>();
+
+            var customBySitterDate = (RecurringRulesForTest == null && ConcreteAvailabilitiesForTest == null)
+                ? GetCustomDateIntervalsBulk(sitterIds, dateMin, dateMax, cityLower)
+                : new Dictionary<(int SitterId, DateTime Date), List<TimeInterval>>();
+
             // Evaluate each sitter/date
             foreach (var sitterId in sitterIds)
             {
@@ -358,6 +412,19 @@ namespace WebApplication2.Services.Implementations
                 {
                     var dateOnly = date.Date;
                     var result = new EffectiveAvailabilityResult();
+
+                    if (daysOffMap.Contains((sitterId, dateOnly)))
+                    {
+                        results.Add(result);
+                        continue;
+                    }
+
+                    // Additive one-time custom-date intervals (overridden only by global
+                    // pause and SitterDayOff above). Combined as a UNION with active
+                    // weekly recurring rules below — neither source overwrites the other.
+                    List<TimeInterval> customIntervals = null;
+                    bool hasCustom = customBySitterDate.TryGetValue((sitterId, dateOnly), out customIntervals)
+                                     && customIntervals != null && customIntervals.Count > 0;
 
                     // Recurring governance
                     // D2 FIX (bulk path): Weekday-scoped governance — only consider rules
@@ -369,33 +436,50 @@ namespace WebApplication2.Services.Implementations
                                     && r.Weekday == (int)date.DayOfWeek)
                         .ToList();
 
-                    if (weekdayRules.Count > 0)
+                    if (weekdayRules.Count > 0 || hasCustom)
                     {
-                        result.Source = AvailabilitySource.RecurringRule;
+                        var mergedSlots = new HashSet<int>();
+                        var combinedIntervals = new List<TimeInterval>();
+                        bool hasActiveRecurring = false;
 
+                        foreach (var rule in weekdayRules)
                         {
-                            var mergedSlots = new HashSet<int>();
-                            var mergedIntervals = new List<TimeInterval>();
-                            foreach (var rule in weekdayRules)
+                            if (rule.IsActive)
                             {
-                                if (rule.IsActive)
+                                if (!string.IsNullOrEmpty(cityLower) && !string.IsNullOrEmpty(rule.City))
                                 {
-                                    if (!string.IsNullOrEmpty(cityLower) && !string.IsNullOrEmpty(rule.City))
-                                    {
-                                        var rcLower = rule.City.Trim().ToLower();
-                                        if (rcLower != cityLower && !rcLower.Contains(cityLower) && !cityLower.Contains(rcLower))
-                                            continue;
-                                    }
-
-                                    mergedIntervals.Add(new TimeInterval(rule.StartTime, rule.EndTime));
-                                    var slots = DeriveSlots(rule, cityLower);
-                                    foreach (var sid in slots)
-                                        mergedSlots.Add(sid);
+                                    var rcLower = rule.City.Trim().ToLower();
+                                    if (rcLower != cityLower && !rcLower.Contains(cityLower) && !cityLower.Contains(rcLower))
+                                        continue;
                                 }
+
+                                hasActiveRecurring = true;
+                                combinedIntervals.Add(new TimeInterval(rule.StartTime, rule.EndTime));
+                                foreach (var sid in DeriveSlots(rule, cityLower))
+                                    mergedSlots.Add(sid);
                             }
-                            result.EffectiveSlotIds = mergedSlots.ToList();
-                            result.AvailableIntervals = mergedIntervals;
                         }
+
+                        if (hasCustom)
+                        {
+                            combinedIntervals.AddRange(customIntervals);
+                        }
+
+                        var merged = MergeIntervals(combinedIntervals);
+                        if (hasCustom)
+                        {
+                            foreach (var ts in allTimeSlotsBulk)
+                            {
+                                if (merged.Any(iv => iv.Start <= ts.StartTime.Value && iv.End >= ts.EndTime.Value))
+                                    mergedSlots.Add(ts.Slot_ID);
+                            }
+                        }
+
+                        result.Source = hasActiveRecurring
+                            ? AvailabilitySource.RecurringRule
+                            : (hasCustom ? AvailabilitySource.Concrete : AvailabilitySource.RecurringRule);
+                        result.EffectiveSlotIds = mergedSlots.ToList();
+                        result.AvailableIntervals = merged;
                     }
 
                     // Concrete fallback if no recurring source
@@ -461,10 +545,217 @@ namespace WebApplication2.Services.Implementations
                 throw new KeyNotFoundException("Babysitter not found or inactive.");
         }
 
+        private List<TimeInterval> GetCustomDateIntervals(int sitterId, DateTime date, string cityLower)
+        {
+            // Expired one-time availability must never be offered after its calendar day passes.
+            if (date.Date < DateTime.Today)
+                return null;
+
+            try
+            {
+                var rows = _db.Database.SqlQuery<CustomDateIntervalRow>(
+                    @"SELECT StartTime, EndTime, City
+                      FROM dbo.SitterCustomDateInterval
+                      WHERE Sitter_ID = @p0
+                        AND AvailableDate = @p1
+                        AND IsDeleted = 0
+                      ORDER BY StartTime",
+                    new SqlParameter("@p0", SqlDbType.Int) { Value = sitterId },
+                    new SqlParameter("@p1", SqlDbType.Date) { Value = date.Date }).ToList();
+
+                var result = new List<TimeInterval>();
+                foreach (var r in rows)
+                {
+                    if (!string.IsNullOrEmpty(cityLower) && !string.IsNullOrEmpty(r.City))
+                    {
+                        var rcLower = r.City.Trim().ToLower();
+                        if (rcLower != cityLower && !rcLower.Contains(cityLower) && !cityLower.Contains(rcLower))
+                            continue;
+                    }
+                    result.Add(new TimeInterval(r.StartTime, r.EndTime));
+                }
+                return result;
+            }
+            catch (SqlException ex) when (ex.Number == 208)
+            {
+                // Additive table not yet deployed on this database; gracefully skip.
+                return null;
+            }
+        }
+
+        private Dictionary<(int SitterId, DateTime Date), List<TimeInterval>> GetCustomDateIntervalsBulk(
+            int[] sitterIds,
+            DateTime dateMin,
+            DateTime dateMax,
+            string cityLower)
+        {
+            var map = new Dictionary<(int SitterId, DateTime Date), List<TimeInterval>>();
+            if (sitterIds == null || sitterIds.Length == 0 || dateMax.Date < DateTime.Today)
+                return map;
+
+            var effectiveMin = dateMin.Date < DateTime.Today ? DateTime.Today : dateMin.Date;
+
+            try
+            {
+                var sitterIdList = string.Join(",", sitterIds.Distinct());
+                var rows = _db.Database.SqlQuery<CustomDateIntervalBulkRow>(
+                    @"SELECT Sitter_ID AS SitterId, AvailableDate, StartTime, EndTime, City
+                      FROM dbo.SitterCustomDateInterval
+                      WHERE IsDeleted = 0
+                        AND Sitter_ID IN (" + sitterIdList + @")
+                        AND AvailableDate >= @p0
+                        AND AvailableDate <= @p1
+                      ORDER BY Sitter_ID, AvailableDate, StartTime",
+                    new SqlParameter("@p0", SqlDbType.Date) { Value = effectiveMin },
+                    new SqlParameter("@p1", SqlDbType.Date) { Value = dateMax.Date }).ToList();
+
+                foreach (var r in rows)
+                {
+                    if (!string.IsNullOrEmpty(cityLower) && !string.IsNullOrEmpty(r.City))
+                    {
+                        var rcLower = r.City.Trim().ToLower();
+                        if (rcLower != cityLower && !rcLower.Contains(cityLower) && !cityLower.Contains(rcLower))
+                            continue;
+                    }
+
+                    var key = (r.SitterId, r.AvailableDate.Date);
+                    if (!map.TryGetValue(key, out var list))
+                    {
+                        list = new List<TimeInterval>();
+                        map[key] = list;
+                    }
+                    list.Add(new TimeInterval(r.StartTime, r.EndTime));
+                }
+                return map;
+            }
+            catch (SqlException ex) when (ex.Number == 208)
+            {
+                // Additive table not yet deployed on this database; gracefully skip.
+                return map;
+            }
+        }
+
+        /// <summary>
+        /// Normalizes and merges overlapping or adjacent intervals (e.g. 08:00–10:00
+        /// + 08:00–14:00 => 08:00–14:00; 10:00–12:00 + 12:00–14:00 => 10:00–14:00)
+        /// without modifying any saved DB records.
+        /// </summary>
+        public static List<TimeInterval> MergeIntervals(IEnumerable<TimeInterval> intervals)
+        {
+            if (intervals == null)
+                return new List<TimeInterval>();
+
+            var sorted = intervals
+                .Where(i => i.End > i.Start)
+                .OrderBy(i => i.Start)
+                .ThenBy(i => i.End)
+                .ToList();
+
+            var merged = new List<TimeInterval>();
+            foreach (var cur in sorted)
+            {
+                if (merged.Count == 0)
+                {
+                    merged.Add(cur);
+                    continue;
+                }
+
+                var last = merged[merged.Count - 1];
+                if (cur.Start <= last.End)
+                {
+                    if (cur.End > last.End)
+                        merged[merged.Count - 1] = new TimeInterval(last.Start, cur.End);
+                }
+                else
+                {
+                    merged.Add(cur);
+                }
+            }
+            return merged;
+        }
+
+        private List<int> DeriveSlotsForIntervals(IEnumerable<TimeInterval> intervals)
+        {
+            var list = intervals?.ToList();
+            if (list == null || list.Count == 0)
+                return new List<int>();
+
+            var allTimeSlots = TimeSlotsForTest ?? _db.TimeSlots
+                .Where(ts => !ts.IsDeleted && ts.StartTime.HasValue && ts.EndTime.HasValue)
+                .ToList();
+
+            var slotIds = new List<int>();
+            foreach (var ts in allTimeSlots)
+            {
+                if (list.Any(iv => iv.Start <= ts.StartTime.Value && iv.End >= ts.EndTime.Value))
+                {
+                    if (!slotIds.Contains(ts.Slot_ID))
+                        slotIds.Add(ts.Slot_ID);
+                }
+            }
+            return slotIds;
+        }
+
+        /// <summary>
+        /// Flexible working-window rule: selected slots define the outer working window
+        /// [earliest Start, latest End] for that day. Gaps between selected slots are
+        /// included (e.g. 08:00–10:00, 11:00–13:00, 14:00–16:00 => 08:00–16:00).
+        /// Does not extend before the earliest start or after the latest end.
+        /// </summary>
+        public static TimeInterval? ComputeOuterWorkingWindow(IEnumerable<TimeInterval> availableIntervals)
+        {
+            if (availableIntervals == null)
+                return null;
+
+            var valid = availableIntervals.Where(i => i.End > i.Start).ToList();
+            if (valid.Count == 0)
+                return null;
+
+            var minStart = valid.Min(i => i.Start);
+            var maxEnd = valid.Max(i => i.End);
+            return new TimeInterval(minStart, maxEnd);
+        }
+
+        /// <summary>
+        /// Checks whether [requestedStart, requestedEnd] falls completely inside the
+        /// sitter's effective outer working window [earliest Start, latest End].
+        /// Gaps between selected slots are eligible unless blocked by a booking/day off.
+        /// </summary>
+        public static bool IsIntervalCovered(
+            IEnumerable<TimeInterval> availableIntervals,
+            TimeSpan requestedStart,
+            TimeSpan requestedEnd)
+        {
+            if (requestedEnd <= requestedStart)
+                return false;
+
+            var window = ComputeOuterWorkingWindow(availableIntervals);
+            if (!window.HasValue)
+                return false;
+
+            return window.Value.Start <= requestedStart && window.Value.End >= requestedEnd;
+        }
+
         public void Dispose()
         {
             if (_ownsContext && _db != null)
                 _db.Dispose();
+        }
+
+        internal sealed class CustomDateIntervalRow
+        {
+            public TimeSpan StartTime { get; set; }
+            public TimeSpan EndTime { get; set; }
+            public string City { get; set; }
+        }
+
+        internal sealed class CustomDateIntervalBulkRow
+        {
+            public int SitterId { get; set; }
+            public DateTime AvailableDate { get; set; }
+            public TimeSpan StartTime { get; set; }
+            public TimeSpan EndTime { get; set; }
+            public string City { get; set; }
         }
 
         internal sealed class RecurringRuleSlotRow

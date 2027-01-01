@@ -19,6 +19,7 @@
   max-width: 480px;
   margin: 0 auto;
   box-sizing: border-box;
+}
 
 /* Phase 8L: skip-links were referenced in AppLayout.jsx but never
    defined, so they rendered as visible blue links at the top of every
@@ -49,7 +50,5 @@
   text-decoration: none;
   box-shadow: 0 6px 20px rgb(var(--primary-rgb) / 0.35);
   z-index: 9999;
-}
-
 }
 

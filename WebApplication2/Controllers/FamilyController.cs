@@ -942,6 +942,71 @@ namespace WebApplication2.Controllers
             }
         }
 
+        [HttpPost]
+        [Route("children/{childId:int}/soothing-media/play")]
+        [SessionAuthorize(Roles = "Parent")]
+        public IHttpActionResult TriggerManualSoothingPlayback(int childId)
+        {
+            if (childId <= 0)
+                return BadRequest("Child ID must be positive.");
+
+            int userId = ClaimsPrincipalHelper.GetUserId();
+            if (userId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new WebApplication2.Models.BabySitterBooking_and_BabyMinderEntities())
+                {
+                    if (!WebApplication2.Infrastructure.GuardianAccessHelper.ParentCanAccessChild(db, userId, childId))
+                        return Content(HttpStatusCode.Forbidden, "You are not authorized to trigger soothing media for this child.");
+
+                    int hasTable = db.Database.SqlQuery<int>(
+                        "SELECT CASE WHEN OBJECT_ID('dbo.ManualSoothingPlaybackRequest', 'U') IS NOT NULL THEN 1 ELSE 0 END").FirstOrDefault();
+                    if (hasTable == 0)
+                        return BadRequest("Manual soothing playback is not enabled on this database schema.");
+
+                    var mediaPath = db.Database.SqlQuery<string>(
+                        "SELECT TOP 1 StoragePath FROM dbo.ChildSoothingMedia WHERE Child_ID = @p0 AND IsActive = 1 AND IsDeleted = 0 ORDER BY SoothingMedia_ID DESC",
+                        childId).FirstOrDefault();
+                    if (string.IsNullOrWhiteSpace(mediaPath) || !System.IO.File.Exists(mediaPath))
+                        return Content(HttpStatusCode.NotFound, "No active soothing media recording was found for this child.");
+
+                    int activeDevices = db.Database.SqlQuery<int>(
+                        @"SELECT COUNT(1)
+                          FROM dbo.MonitoringDeviceSession d
+                          JOIN dbo.IndependentMonitoringSession s ON s.IndependentMonitoringSession_ID = d.IndependentMonitoringSession_ID
+                          WHERE s.Child_ID = @p0 AND s.Status = 'Active' AND s.IsDeleted = 0
+                            AND d.RevokedAtUtc IS NULL AND d.ExpiresAtUtc > GETUTCDATE()",
+                        childId).FirstOrDefault();
+                    if (activeDevices == 0)
+                        return BadRequest("No paired nursery monitoring device is currently active for this child.");
+
+                    // Expire stale pending requests (>10 min)
+                    db.Database.ExecuteSqlCommand(
+                        "UPDATE dbo.ManualSoothingPlaybackRequest SET Status = 'Expired' WHERE Child_ID = @p0 AND Status = 'Pending' AND CreatedAtUtc < DATEADD(minute, -10, SYSUTCDATETIME()) AND IsDeleted = 0",
+                        childId);
+
+                    int reqId = db.Database.SqlQuery<int>(
+                        @"INSERT INTO dbo.ManualSoothingPlaybackRequest (Child_ID, RequestedByUserId, Status, CreatedAtUtc, IsDeleted)
+                          VALUES (@p0, @p1, 'Pending', SYSUTCDATETIME(), 0);
+                          SELECT CAST(SCOPE_IDENTITY() AS INT);",
+                        childId, userId).Single();
+
+                    return Ok(new { success = true, requestId = reqId, childId = childId, status = "Pending" });
+                }
+            }
+            catch (System.Data.SqlClient.SqlException ex) when (ex.Number == 2601 || ex.Number == 2627)
+            {
+                return Content(HttpStatusCode.Conflict, "A soothing playback request is already pending for this child.");
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError("FamilyController.TriggerManualSoothingPlayback: {0}", ex);
+                return BadRequest(ex.Message);
+            }
+        }
+
         // =================================================================
         // CRY ALERT ESCALATION ENGINE
         // =================================================================

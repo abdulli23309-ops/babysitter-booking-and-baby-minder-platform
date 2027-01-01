@@ -6,6 +6,8 @@ import Button from '../../components/ui/Button';
 import CopyButton from '../../components/ui/CopyButton';
 import LoadingSpinner from '../../components/ui/LoadingSpinner';
 import AssignedTasksCard from '../../components/ui/AssignedTasksCard';
+import QuickReassuranceButton from './QuickReassuranceButton';
+import TaskEvidencePanel from '../../components/monitoring/TaskEvidencePanel';
 
 import UserAvatar from '../../components/ui/UserAvatar';
 import SitterMonitoringPanel from '../../components/monitoring/SitterMonitoringPanel';
@@ -75,6 +77,8 @@ export default function ActiveJobDetails() {
     : (queryJobId ? parseInt(queryJobId, 10) : (passedJob?.Job_ID ?? passedJob?.jobId ?? null));
 
   const [job, setJob] = useState(passedJob ?? null);
+  const [extResponding, setExtResponding] = useState(false);
+  const [completingTaskKey, setCompletingTaskKey] = useState(null);
   // PHASE 9.9 - remembers WHICH child-photo URL failed, so a later job reload
   // carrying a different photo still gets its chance to render.
   const [childPillPicError, setChildPillPicError] = useState(null);
@@ -577,8 +581,9 @@ export default function ActiveJobDetails() {
   const sessionStart = job?.SessionStartedAt ? new Date(job.SessionStartedAt).getTime() : null;
   const now = tick;
   const lastSlotEnd = job?.SlotTimes?.length ? job.SlotTimes[job.SlotTimes.length - 1].EndTime : null;
-  const scheduledEnd = (job?.JobDate && lastSlotEnd)
-    ? new Date(`${job.JobDate.split('T')[0]}T${lastSlotEnd}`).getTime() : null;
+  const effectiveEnd = job?.EffectiveEndTime || lastSlotEnd;
+  const scheduledEnd = (job?.JobDate && effectiveEnd)
+    ? new Date(`${job.JobDate.split('T')[0]}T${effectiveEnd}`).getTime() : null;
 
   const FIFTEEN_MIN_MS = 15 * 60 * 1000;
   const remaining = scheduledEnd != null ? scheduledEnd - now : null;
@@ -1052,6 +1057,73 @@ export default function ActiveJobDetails() {
           </div>
         </div>
 
+        {job?.PendingExtension && (
+          <div
+            style={{
+              background: 'rgba(245, 158, 11, 0.1)',
+              border: '1px solid rgba(245, 158, 11, 0.4)',
+              borderRadius: '14px',
+              padding: '12px 14px',
+              marginBottom: '12px',
+            }}
+          >
+            <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '4px' }}>
+              Time Extension Requested (+{job.PendingExtension.AdditionalMinutes} min)
+            </div>
+            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary, #4b5563)', marginBottom: '10px' }}>
+              Parent requested to extend this booking. Accepting updates the scheduled end time and pro-rated payment.
+            </div>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button
+                type="button"
+                disabled={extResponding}
+                onClick={async () => {
+                  if (extResponding) return;
+                  setExtResponding(true);
+                  try {
+                    await API.acceptJobExtension(numericJobId, job.PendingExtension.ExtensionId);
+                    const updated = await API.getJobDetails(numericJobId);
+                    if (updated) setJob((prev) => ({ ...(prev || {}), ...updated }));
+                  } catch {
+                    /* handled on next poll */
+                  } finally {
+                    setExtResponding(false);
+                  }
+                }}
+                style={{
+                  padding: '8px 14px', borderRadius: '10px', border: 'none',
+                  background: '#16a34a', color: '#fff', fontWeight: 700, fontSize: '12px', cursor: 'pointer',
+                }}
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                disabled={extResponding}
+                onClick={async () => {
+                  if (extResponding) return;
+                  setExtResponding(true);
+                  try {
+                    await API.rejectJobExtension(numericJobId, job.PendingExtension.ExtensionId);
+                    const updated = await API.getJobDetails(numericJobId);
+                    if (updated) setJob((prev) => ({ ...(prev || {}), ...updated }));
+                  } catch {
+                    /* handled on next poll */
+                  } finally {
+                    setExtResponding(false);
+                  }
+                }}
+                style={{
+                  padding: '8px 14px', borderRadius: '10px', border: '1px solid #d1d5db',
+                  background: 'transparent', fontWeight: 600, fontSize: '12px', cursor: 'pointer',
+                }}
+              >
+                Decline
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* ── Phase 10.0 — ASSIGNED TASKS (read-only) ─
             The same server-authoritative allocation the parent sees: one
             Job.AssignedTasks, read by both roles. No checkboxes, no editing. */}
@@ -1060,7 +1132,38 @@ export default function ActiveJobDetails() {
           children={job.Children ?? job.children}
           childTasks={job.ChildTasks ?? job.childTasks}
           assignedTasks={job.AssignedTasks ?? job.assignedTasks}
+          taskCompletions={job.TaskCompletions ?? job.taskCompletions ?? []}
+          interactive={status === 'In Progress'}
+          completingKey={completingTaskKey}
+          onCompleteTask={async (childId, taskId) => {
+            if (!numericJobId || completingTaskKey) return;
+            const key = `${childId}|${taskId}`;
+            setCompletingTaskKey(key);
+            try {
+              await API.completeJobTask(numericJobId, childId, taskId);
+              const updated = await API.getJobDetails(numericJobId);
+              if (updated) setJob((prev) => ({ ...(prev || {}), ...updated }));
+            } catch {
+              /* refreshed on poll or retry */
+            } finally {
+              setCompletingTaskKey(null);
+            }
+          }}
         />
+        {status === 'In Progress' && numericJobId && (
+          <div style={{ marginTop: '12px', display: 'flex', justifyContent: 'center' }}>
+            <QuickReassuranceButton jobId={numericJobId} childId={job.Child_ID ?? null} />
+          </div>
+        )}
+        {numericJobId && (
+          <TaskEvidencePanel
+            jobId={numericJobId}
+            canUpload={status === 'In Progress'}
+            children={job.Children ?? job.children ?? []}
+            childTasks={job.ChildTasks ?? job.childTasks ?? []}
+            assignedTasks={job.AssignedTasks ?? job.assignedTasks ?? []}
+          />
+        )}
       </main>
 
       <BabysitterBottomNav />

@@ -4,7 +4,7 @@
   max-width: 480px;
   margin: 0 auto;
   min-height: 100vh;
-  background: var(--color-background, #f7f8fb);
+  background: transparent;
   display: flex;
   flex-direction: column;
   position: relative;

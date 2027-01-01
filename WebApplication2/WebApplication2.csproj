@@ -147,6 +147,7 @@
     <Compile Include="App_Start\WebApiConfig.cs" />
     <Compile Include="Controllers\AuthController.cs" />
     <Compile Include="Controllers\BabySitterController.cs" />
+    <Compile Include="Controllers\CompletionFeaturesController.cs" />
     <Compile Include="Controllers\BidsController.cs" />
     <Compile Include="Controllers\ChildrenController.cs" />
     <!-- PHASE 11: legacy api/cry-detection controller removed. Cry incidents are served by MonitoringController + CryIncidentService. -->
@@ -220,6 +221,8 @@
     <Compile Include="Services\Interfaces\IJobSeriesRepository.cs" />
     <Compile Include="Services\Implementations\JobSeriesRepository.cs" />
     <Compile Include="Services\Implementations\JobService.cs" />
+    <Compile Include="Services\Implementations\JobExtensionHelper.cs" />
+    <Compile Include="Services\Implementations\JobTaskCompletionHelper.cs" />
     <Compile Include="Services\Interfaces\IJobInvitationService.cs" />
     <Compile Include="Services\Implementations\JobInvitationService.cs" />
     <Compile Include="Services\Interfaces\IBidService.cs" />
@@ -258,6 +261,17 @@
     <Compile Include="Services\Interfaces\ISoothingMediaService.cs" />
     <Compile Include="Services\Implementations\SoothingMediaService.cs" />
     <Compile Include="Infrastructure\FamilyEscalationScheduler.cs" />
+    <Compile Include="Infrastructure\ChildEligibilityHelper.cs" />
+    <Compile Include="Infrastructure\SitterDayOffHelper.cs" />
+    <Compile Include="Infrastructure\SitterWorkAreaHelper.cs" />
+    <Compile Include="Infrastructure\SitterCustomDateIntervalHelper.cs" />
+    <Compile Include="Infrastructure\CancellationPolicyHelper.cs" />
+    <Compile Include="Infrastructure\CompletionFeaturesHelper.cs" />
+    <Compile Include="Infrastructure\ParentHomeLocationHelper.cs" />
+    <Compile Include="Infrastructure\GuardianAccessHelper.cs" />
+    <Compile Include="Infrastructure\SitterEligibilityHelper.cs" />
+    <Compile Include="Infrastructure\ParentSitterPreferenceHelper.cs" />
+    <Compile Include="Infrastructure\PaymentLedgerHelper.cs" />
     <Compile Include="Models\Babysitter.cs">
       <DependentUpon>Model1.tt</DependentUpon>
     </Compile>

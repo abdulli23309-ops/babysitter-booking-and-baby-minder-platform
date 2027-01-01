@@ -45,7 +45,7 @@ namespace WebApplication2.Services.Implementations
             if (job == null)
                 throw new KeyNotFoundException("Job not found.");
 
-            if (job.Parent_ID != currentUserId)
+            if (!GuardianAccessHelper.ParentCanAccessJob(_db, currentUserId, job))
                 throw new UnauthorizedAccessException("You are not allowed to access this job.");
 
             string jobCity = (job.City ?? "").Trim().ToLower();
@@ -130,6 +130,30 @@ namespace WebApplication2.Services.Implementations
                     matchedSitters = matchedSitters.Where(s => !lockedNow.Contains(s.Sitter_ID)).ToList();
             }
 
+            // Workstream B: exclude globally paused sitters
+            matchedSitters = matchedSitters
+                .Where(s => !SitterEligibilityHelper.IsSitterPaused(s.AvailabilityStatus))
+                .ToList();
+
+            // Phase 5D (G5/G6): exclude sitters marked off on job.JobDate
+            var remainingIds = matchedSitters.Select(s => s.Sitter_ID).ToList();
+            if (remainingIds.Any())
+            {
+                var jobDateOnly = job.JobDate.Date;
+                var daysOffOnDate = SitterDayOffHelper.GetDaysOffMap(_db, remainingIds, jobDateOnly, jobDateOnly);
+                if (daysOffOnDate.Count > 0)
+                {
+                    matchedSitters = matchedSitters
+                        .Where(s => !daysOffOnDate.Contains((s.Sitter_ID, jobDateOnly)))
+                        .ToList();
+                }
+            }
+
+            // Phase 4A: exclude sitters blocked by this parent
+            var blockedForJobParent = ParentSitterPreferenceHelper.GetBlockedSitterIds(_db, currentUserId);
+            if (blockedForJobParent.Count > 0)
+                matchedSitters = matchedSitters.Where(s => !blockedForJobParent.Contains(s.Sitter_ID)).ToList();
+
             var result = matchedSitters.Select(b => new MatchingSitterResultDto
             {
                 Sitter_ID = b.Sitter_ID,
@@ -150,7 +174,8 @@ namespace WebApplication2.Services.Implementations
             if (filter == null)
                 filter = new FilterSittersDTO();
 
-            var query = _db.Babysitters.Where(s => !s.IsDeleted);
+            var query = _db.Babysitters.Where(s => !s.IsDeleted
+                && (s.AvailabilityStatus == null || s.AvailabilityStatus.Trim().ToLower() != "paused"));
 
             if (filter.MinExperience.HasValue)
                 query = query.Where(s => s.ExperienceYears >= filter.MinExperience);
@@ -180,13 +205,21 @@ namespace WebApplication2.Services.Implementations
             // Pre-computed constants for EF6 translation
             string sitterRole = UserRole.Sitter.ToDisplayString();
 
-            var sitters = query.ToList().Select(s => new SitterDTO
+            var rawSitters = query.ToList();
+            var genders = SitterEligibilityHelper.GetSitterGenders(_db, rawSitters.Select(x => x.Sitter_ID));
+            var nowUtc = DateTime.UtcNow;
+
+            var sitters = rawSitters.Select(s => new SitterDTO
             {
                 Sitter_ID = s.Sitter_ID,
                 FullName = s.FullName,
                 HourlyRate = s.HourlyRate ?? 0,
                 ExperienceYears = s.ExperienceYears ?? 0,
                 PictureAddress = s.PictureAddress,
+                DOB = s.DOB,
+                Age = SitterEligibilityHelper.ComputeAge(s.DOB, nowUtc),
+                Gender = genders.ContainsKey(s.Sitter_ID) ? genders[s.Sitter_ID] : null,
+                AvailabilityStatus = string.IsNullOrWhiteSpace(s.AvailabilityStatus) ? SitterEligibilityHelper.StatusAvailable : s.AvailabilityStatus,
                 City = filter.City,
                 Rating = _db.Reviews
                     .Where(r => !r.IsDeleted && r.ReviewFor_ID == s.Sitter_ID && r.ReviewForRole == sitterRole)
@@ -195,6 +228,20 @@ namespace WebApplication2.Services.Implementations
 
             if (filter.MinRating.HasValue)
                 sitters = sitters.Where(s => s.Rating >= filter.MinRating).ToList();
+
+            if (filter.MinAge.HasValue || filter.MaxAge.HasValue || !string.IsNullOrWhiteSpace(filter.PreferredGender))
+            {
+                sitters = sitters.Where(s => SitterEligibilityHelper.MatchesEligibility(
+                    s.DOB ?? default(DateTime), s.Gender, filter.MinAge, filter.MaxAge, filter.PreferredGender, out _)).ToList();
+            }
+
+            if (string.Equals(ClaimsPrincipalHelper.GetRole(), UserRole.Parent.ToDisplayString(), StringComparison.OrdinalIgnoreCase))
+            {
+                int callerParentId = ClaimsPrincipalHelper.GetUserId();
+                var blockedIds = ParentSitterPreferenceHelper.GetBlockedSitterIds(_db, callerParentId);
+                if (blockedIds.Count > 0)
+                    sitters = sitters.Where(s => !blockedIds.Contains(s.Sitter_ID)).ToList();
+            }
 
             return sitters;
         }
@@ -225,7 +272,8 @@ namespace WebApplication2.Services.Implementations
             else if (!hasSelectedDates)
                 endDate = startDate;
 
-            var query = _db.Babysitters.Where(s => !s.IsDeleted);
+            var query = _db.Babysitters.Where(s => !s.IsDeleted
+                && (s.AvailabilityStatus == null || s.AvailabilityStatus.Trim().ToLower() != "paused"));
 
             if (dto.MinExperienceYears.HasValue)
                 query = query.Where(s => s.ExperienceYears >= dto.MinExperienceYears);
@@ -265,18 +313,106 @@ namespace WebApplication2.Services.Implementations
             // Pre-computed constants for EF6 translation
             string sitterRole = UserRole.Sitter.ToDisplayString();
 
-            var sitters = query.ToList().Select(s => new SitterDTO
+            var rawSearchSitters = query.ToList();
+            var searchGenders = SitterEligibilityHelper.GetSitterGenders(_db, rawSearchSitters.Select(x => x.Sitter_ID));
+            var searchChildPrefs = ChildEligibilityHelper.GetSitterChildPreferencesMap(_db, rawSearchSitters.Select(x => x.Sitter_ID));
+            var searchNowUtc = DateTime.UtcNow;
+
+            var sitters = rawSearchSitters.Select(s =>
             {
-                Sitter_ID = s.Sitter_ID,
-                FullName = s.FullName,
-                HourlyRate = ResolveRate(s, dto),
-                ExperienceYears = s.ExperienceYears ?? 0,
-                PictureAddress = s.PictureAddress,
-                City = dto.City,
-                Rating = _db.Reviews
-                    .Where(r => !r.IsDeleted && r.ReviewFor_ID == s.Sitter_ID && r.ReviewForRole == sitterRole)
-                    .Average(r => (decimal?)r.Rating) ?? 0
+                var cp = searchChildPrefs.ContainsKey(s.Sitter_ID) ? searchChildPrefs[s.Sitter_ID] : null;
+                return new SitterDTO
+                {
+                    Sitter_ID = s.Sitter_ID,
+                    FullName = s.FullName,
+                    HourlyRate = ResolveRate(s, dto),
+                    ExperienceYears = s.ExperienceYears ?? 0,
+                    PictureAddress = s.PictureAddress,
+                    DOB = s.DOB,
+                    Age = SitterEligibilityHelper.ComputeAge(s.DOB, searchNowUtc),
+                    Gender = searchGenders.ContainsKey(s.Sitter_ID) ? searchGenders[s.Sitter_ID] : null,
+                    PreferredChildMinAgeYears = cp?.MinChildAgeYears,
+                    PreferredChildMaxAgeYears = cp?.MaxChildAgeYears,
+                    PreferredChildGender = cp?.PreferredChildGender,
+                    AcceptsMultipleChildren = cp?.AcceptsMultipleChildren ?? false,
+                    MaxChildrenPerBooking = cp?.MaxChildrenPerBooking,
+                    AvailabilityStatus = string.IsNullOrWhiteSpace(s.AvailabilityStatus) ? SitterEligibilityHelper.StatusAvailable : s.AvailabilityStatus,
+                    City = dto.City,
+                    Rating = _db.Reviews
+                        .Where(r => !r.IsDeleted && r.ReviewFor_ID == s.Sitter_ID && r.ReviewForRole == sitterRole)
+                        .Average(r => (decimal?)r.Rating) ?? 0
+                };
             }).Where(s => s.Rating >= dto.MinRating).ToList();
+
+            if (dto.MinAge.HasValue || dto.MaxAge.HasValue || !string.IsNullOrWhiteSpace(dto.PreferredGender))
+            {
+                sitters = sitters.Where(s => SitterEligibilityHelper.MatchesEligibility(
+                    s.DOB ?? default(DateTime), s.Gender, dto.MinAge, dto.MaxAge, dto.PreferredGender, out _)).ToList();
+            }
+
+            // Validate selected ChildIds (ownership, age, gender, and actual child count).
+            // Never trust a client-provided ChildCount without validating the actual selected children.
+            var selectedChildIds = dto.ChildIds != null
+                ? dto.ChildIds.Where(cid => cid > 0).Distinct().ToList()
+                : new List<int>();
+            var selectedChildren = new List<Child>();
+            int effectiveChildCount = 0;
+
+            if (selectedChildIds.Count > 0)
+            {
+                if (!string.Equals(ClaimsPrincipalHelper.GetRole(), UserRole.Parent.ToDisplayString(), StringComparison.OrdinalIgnoreCase))
+                    throw new UnauthorizedAccessException("Only an authenticated parent can filter by selected children.");
+
+                int callerParentId = ClaimsPrincipalHelper.GetUserId();
+                if (callerParentId <= 0)
+                    throw new UnauthorizedAccessException("Authentication is required to filter by selected children.");
+
+                var accessibleIds = GuardianAccessHelper.GetBookingAuthorizedChildIds(_db, callerParentId);
+                if (selectedChildIds.Any(cid => !accessibleIds.Contains(cid)))
+                    throw new UnauthorizedAccessException("Access denied: one or more selected children do not belong to your account.");
+
+                selectedChildren = _db.Children
+                    .Where(c => !c.IsDeleted && selectedChildIds.Contains(c.Child_ID))
+                    .ToList();
+
+                if (selectedChildren.Count != selectedChildIds.Count)
+                    throw new UnauthorizedAccessException("Access denied: one or more selected children are unavailable.");
+
+                effectiveChildCount = selectedChildren.Count;
+
+                DateTime serviceDateForElig = DateTime.Today;
+                if (!string.IsNullOrWhiteSpace(dto.StartDate) && DateTime.TryParse(dto.StartDate, out DateTime parsedStartForElig))
+                    serviceDateForElig = parsedStartForElig.Date;
+
+                // Apply every sitter's child age & gender preferences to EVERY selected child.
+                sitters = sitters.Where(s =>
+                {
+                    var cp = searchChildPrefs.ContainsKey(s.Sitter_ID) ? searchChildPrefs[s.Sitter_ID] : null;
+                    return selectedChildren.All(ch => ChildEligibilityHelper.EvaluateChildForSitter(ch, cp, serviceDateForElig).IsEligible);
+                }).ToList();
+            }
+            else if (dto.ChildCount.HasValue && dto.ChildCount.Value > 1)
+            {
+                effectiveChildCount = dto.ChildCount.Value;
+            }
+
+            // Multi-child capacity filtering:
+            // - Multi-child sitters remain fully eligible for single-child searches (effectiveChildCount <= 1).
+            // - When effectiveChildCount > 1, exclude sitters who do not accept multiple children or whose max capacity < effectiveChildCount.
+            if (effectiveChildCount > 1)
+            {
+                sitters = sitters
+                    .Where(s => s.AcceptsMultipleChildren && (s.MaxChildrenPerBooking ?? 1) >= effectiveChildCount)
+                    .ToList();
+            }
+
+            if (string.Equals(ClaimsPrincipalHelper.GetRole(), UserRole.Parent.ToDisplayString(), StringComparison.OrdinalIgnoreCase))
+            {
+                int callerParentId = ClaimsPrincipalHelper.GetUserId();
+                var blockedIds = ParentSitterPreferenceHelper.GetBlockedSitterIds(_db, callerParentId);
+                if (blockedIds.Count > 0)
+                    sitters = sitters.Where(s => !blockedIds.Contains(s.Sitter_ID)).ToList();
+            }
 
             // Rule G: exclude locked sitters from search
             var candidateIds = sitters.Select(s => s.Sitter_ID).ToList();
@@ -450,16 +586,22 @@ namespace WebApplication2.Services.Implementations
                     }
                 }
 
-                // Partial matching: include sitter when at least ONE requested (date, period) is Available.
-                if (availableCount == 0)
+                int totalRequested = datesToCheck.Count * requiredSlots.Count;
+                bool isRepeatDays = string.Equals(dto.AvailabilityType, "Repeat Days", StringComparison.OrdinalIgnoreCase);
+
+                // Strict Repeat Days matching (approved product contract):
+                // Every requested (date, period) occurrence MUST be Available.
+                // Any active day off, existing booking conflict, or unavailable weekday/time excludes the sitter.
+                // One Day retains its existing behaviour.
+                if (isRepeatDays ? availableCount != totalRequested : availableCount == 0)
                 {
                     Trace.TraceWarning(
-                        "[MatchingSearch] Sitter {0} excluded: 0 available periods across {1} date(s) and {2} slot(s) (booked={3}, unavailable={4}).",
-                        s.Sitter_ID, datesToCheck.Count, requiredSlots.Count, bookedCount, unavailableCount);
+                        "[MatchingSearch] Sitter {0} excluded ({1}): {2}/{3} available periods across {4} date(s) and {5} slot(s) (booked={6}, unavailable={7}).",
+                        s.Sitter_ID,
+                        isRepeatDays ? "strict Repeat Days" : "One Day",
+                        availableCount, totalRequested, datesToCheck.Count, requiredSlots.Count, bookedCount, unavailableCount);
                     continue;
                 }
-
-                int totalRequested = datesToCheck.Count * requiredSlots.Count;
                 s.IsCommitted = false;
                 s.AvailableCount = availableCount;
                 s.BookedCount = bookedCount;
@@ -487,6 +629,8 @@ namespace WebApplication2.Services.Implementations
                 var idList = string.Join(",", sitterIds);
                 var cityEscaped = (dto.City ?? "").Replace("'", "''").Trim().ToLower();
 
+                var workAreaMap = SitterWorkAreaHelper.GetWorkAreaMap(_db, finalSitters.Select(s => s.Sitter_ID));
+
                 var sql = "SELECT Availability_ID, Sitter_ID, Latitude, Longitude, RadiusKm FROM SitterAvailability " +
                           "WHERE IsDeleted = 0 AND Sitter_ID IN (" + idList + ")";
 
@@ -511,6 +655,23 @@ namespace WebApplication2.Services.Implementations
                     geoRows.AddRange(recGeoRows);
                 }
 
+                // Also include coordinates from non-deleted one-time custom-date intervals
+                bool hasCustomDateTable = _db.Database.SqlQuery<int>(
+                    "SELECT CASE WHEN OBJECT_ID(N'dbo.SitterCustomDateInterval', N'U') IS NOT NULL THEN 1 ELSE 0 END")
+                    .FirstOrDefault() == 1;
+                if (hasCustomDateTable)
+                {
+                    var customGeoSql = "SELECT Interval_ID AS Availability_ID, Sitter_ID, Latitude, Longitude, RadiusKm " +
+                                       "FROM dbo.SitterCustomDateInterval " +
+                                       "WHERE IsDeleted = 0 AND Sitter_ID IN (" + idList + ")";
+                    if (!hasGeo)
+                    {
+                        customGeoSql += " AND LOWER(LTRIM(RTRIM(City))) = '" + cityEscaped + "'";
+                    }
+                    var customGeoRows = _db.Database.SqlQuery<SitterAvailabilityCoordsDto>(customGeoSql).ToList();
+                    geoRows.AddRange(customGeoRows);
+                }
+
                 var geoBySitter = geoRows
                     .Where(g => g.Sitter_ID.HasValue)
                     .GroupBy(g => g.Sitter_ID.Value)
@@ -518,6 +679,27 @@ namespace WebApplication2.Services.Implementations
 
                 finalSitters = finalSitters.Where(s =>
                 {
+                    // Priority 1: Authoritative work area & radius on dbo.Babysitter.
+                    // Applies uniformly across weekly recurring, one-time custom-date, and legacy availability.
+                    if (workAreaMap.TryGetValue(s.Sitter_ID, out var wa) && wa != null && wa.HasWorkArea)
+                    {
+                        var waDist = GeoHelper.HaversineDistanceKm(
+                            dto.Latitude.Value, dto.Longitude.Value,
+                            wa.Latitude.Value, wa.Longitude.Value);
+
+                        if (waDist <= wa.RadiusKm.Value)
+                        {
+                            s.DistanceKm = Math.Round(waDist, 2);
+                            return true;
+                        }
+
+                        Trace.TraceWarning(
+                            "[MatchingSearch] Sitter {0} rejected by authoritative work area: dist={1:F2}km > radius={2:F2}km",
+                            s.Sitter_ID, waDist, wa.RadiusKm.Value);
+                        return false;
+                    }
+
+                    // Priority 2 (legacy fallback when sitter has no authoritative work area)
                     List<SitterAvailabilityCoordsDto> rows;
                     if (!geoBySitter.TryGetValue(s.Sitter_ID, out rows) || rows.Count == 0)
                         return true; // rule 1
@@ -564,10 +746,16 @@ namespace WebApplication2.Services.Implementations
                 {
                     s.Message = "Schedule not found, showing all babysitters";
                 }
-                return sitters;
+                return sitters
+                    .OrderByDescending(s => s.Rating)
+                    .ThenByDescending(s => s.AcceptsMultipleChildren ? 1 : 0)
+                    .ToList();
             }
 
-            return finalSitters;
+            return finalSitters
+                .OrderByDescending(s => s.Rating)
+                .ThenByDescending(s => s.AcceptsMultipleChildren ? 1 : 0)
+                .ToList();
         }
 
         public List<MatchingJobDto> GetJobRequestsForSitter(int sitterId)
@@ -609,6 +797,9 @@ namespace WebApplication2.Services.Implementations
 
             foreach (var avail in availabilityGroups)
             {
+                if (avail.Date.HasValue && SitterDayOffHelper.IsDateOff(_db, sitterId, avail.Date.Value.Date))
+                    continue;
+
                 var jobsOnDate = _db.Jobs
                     .Where(j => !j.IsDeleted
                              && (j.Parent == null || !j.Parent.IsDeleted)
@@ -618,6 +809,9 @@ namespace WebApplication2.Services.Implementations
 
                 var matchingJobsForThisDate = jobsOnDate.Where(job =>
                 {
+                    if (job.Parent_ID.HasValue && ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, job.Parent_ID.Value, sitterId))
+                        return false;
+
                     var jg = _db.Database.SqlQuery<JobCoordsDto>(
                         "SELECT Job_ID, Latitude, Longitude FROM Job WHERE Job_ID = @p0",
                         job.Job_ID).FirstOrDefault();
@@ -789,6 +983,7 @@ namespace WebApplication2.Services.Implementations
             // Pre-computed constant for EF6 translation
             string sitterRole = UserRole.Sitter.ToDisplayString();
 
+            var childPrefs = ChildEligibilityHelper.GetSitterChildPreferences(_db, id);
             var dto = new SitterDTO
             {
                 Sitter_ID = s.Sitter_ID,
@@ -799,6 +994,14 @@ namespace WebApplication2.Services.Implementations
                 EmailAddress = s.EmailAddress,
                 PhoneNumber = s.PhoneNumber,
                 DOB = s.DOB,
+                Age = SitterEligibilityHelper.ComputeAge(s.DOB, DateTime.UtcNow),
+                Gender = SitterEligibilityHelper.GetSitterGender(_db, id),
+                PreferredChildMinAgeYears = childPrefs.MinChildAgeYears,
+                PreferredChildMaxAgeYears = childPrefs.MaxChildAgeYears,
+                PreferredChildGender = childPrefs.PreferredChildGender,
+                AcceptsMultipleChildren = childPrefs.AcceptsMultipleChildren,
+                MaxChildrenPerBooking = childPrefs.MaxChildrenPerBooking,
+                AvailabilityStatus = string.IsNullOrWhiteSpace(s.AvailabilityStatus) ? SitterEligibilityHelper.StatusAvailable : s.AvailabilityStatus,
                 Rating = _db.Reviews
                     .Where(r => !r.IsDeleted && r.ReviewFor_ID == s.Sitter_ID && r.ReviewForRole == sitterRole)
                     .Average(r => (decimal?)r.Rating) ?? 0
@@ -813,7 +1016,343 @@ namespace WebApplication2.Services.Implementations
             if (lockoutRow != null)
                 dto.SitterLockedUntil = lockoutRow.SitterLockedUntil;
 
+            if (string.Equals(ClaimsPrincipalHelper.GetRole(), UserRole.Parent.ToDisplayString(), StringComparison.OrdinalIgnoreCase))
+            {
+                int callerParentId = ClaimsPrincipalHelper.GetUserId();
+                if (callerParentId > 0)
+                    dto.IsBlockedByParent = ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, callerParentId, id);
+            }
+
             return dto;
+        }
+
+        public List<RecommendedSitterDto> GetRecommendations(int parentId, RecommendationQueryDto query)
+        {
+            if (parentId <= 0)
+                return new List<RecommendedSitterDto>();
+
+            query = query ?? new RecommendationQueryDto();
+            int limit = query.Limit.HasValue ? Math.Max(1, Math.Min(25, query.Limit.Value)) : 10;
+
+            string normalizedGenderPref = SitterEligibilityHelper.NormalizeGenderPreference(query.PreferredGender);
+            if (query.MinAge.HasValue && query.MinAge.Value < 18)
+                throw new ArgumentException("Minimum age preference cannot be below 18.");
+            if (query.MaxAge.HasValue && query.MaxAge.Value < 18)
+                throw new ArgumentException("Maximum age preference cannot be below 18.");
+            if (query.MinAge.HasValue && query.MaxAge.HasValue && query.MinAge.Value > query.MaxAge.Value)
+                throw new ArgumentException("Minimum age cannot exceed maximum age.");
+
+            var blockedIds = ParentSitterPreferenceHelper.GetBlockedSitterIds(_db, parentId);
+            var favoriteIds = new HashSet<int>(
+                ParentSitterPreferenceHelper.GetFavoriteSitters(_db, parentId)
+                    .Select(f => f.SitterId));
+
+            bool hasWindow = !string.IsNullOrWhiteSpace(query.StartDate)
+                && !string.IsNullOrWhiteSpace(query.StartTime)
+                && !string.IsNullOrWhiteSpace(query.EndTime);
+
+            List<SitterDTO> candidates;
+            if (hasWindow)
+            {
+                string effectiveEnd = string.IsNullOrWhiteSpace(query.EndDate) ? query.StartDate : query.EndDate;
+                candidates = SearchSitters(new SearchSittersDTO
+                {
+                    City = query.City,
+                    Latitude = query.Latitude,
+                    Longitude = query.Longitude,
+                    StartDate = query.StartDate,
+                    EndDate = effectiveEnd,
+                    StartTime = query.StartTime,
+                    EndTime = query.EndTime,
+                    AvailabilityType = "One Day",
+                    MinAge = query.MinAge,
+                    MaxAge = query.MaxAge,
+                    PreferredGender = normalizedGenderPref
+                });
+
+                if (blockedIds.Count > 0)
+                    candidates = candidates.Where(c => !blockedIds.Contains(c.Sitter_ID)).ToList();
+            }
+            else
+            {
+                var baseQuery = _db.Babysitters.Where(s => !s.IsDeleted
+                    && (s.AvailabilityStatus == null || s.AvailabilityStatus.Trim().ToLower() != "paused"));
+
+                if (!string.IsNullOrWhiteSpace(query.City) && (!query.Latitude.HasValue || !query.Longitude.HasValue))
+                {
+                    string cityLower = query.City.Trim().ToLower();
+                    baseQuery = baseQuery.Where(s => _db.SitterAvailabilities.Any(sa =>
+                        !sa.IsDeleted && sa.Sitter_ID == s.Sitter_ID &&
+                        sa.City != null && sa.City.ToLower().Contains(cityLower)));
+                }
+
+                var rawSitters = baseQuery.ToList();
+                if (blockedIds.Count > 0)
+                    rawSitters = rawSitters.Where(s => !blockedIds.Contains(s.Sitter_ID)).ToList();
+
+                var sitterIdsAll = rawSitters.Select(s => s.Sitter_ID).ToList();
+                var lockedSet = new HashSet<int>();
+                if (sitterIdsAll.Count > 0)
+                {
+                    var lockedRows = _db.Database.SqlQuery<SitterLockoutRow>(
+                        "SELECT Sitter_ID, SitterLockedUntil FROM Babysitter WHERE Sitter_ID IN (" + string.Join(",", sitterIdsAll) + ")")
+                        .ToList();
+                    foreach (var lr in lockedRows)
+                    {
+                        if (lr.SitterLockedUntil.HasValue && lr.SitterLockedUntil.Value > DateTime.UtcNow)
+                            lockedSet.Add(lr.Sitter_ID);
+                    }
+                }
+
+                var genders = SitterEligibilityHelper.GetSitterGenders(_db, sitterIdsAll);
+                var nowUtc = DateTime.UtcNow;
+
+                candidates = new List<SitterDTO>();
+                foreach (var s in rawSitters)
+                {
+                    if (lockedSet.Contains(s.Sitter_ID))
+                        continue;
+
+                    string g = genders.ContainsKey(s.Sitter_ID) ? genders[s.Sitter_ID] : null;
+                    if (!SitterEligibilityHelper.MatchesEligibility(s.DOB, g, query.MinAge, query.MaxAge, normalizedGenderPref, out _))
+                        continue;
+
+                    candidates.Add(new SitterDTO
+                    {
+                        Sitter_ID = s.Sitter_ID,
+                        FullName = s.FullName,
+                        HourlyRate = s.HourlyRate ?? 0,
+                        ExperienceYears = s.ExperienceYears ?? 0,
+                        PictureAddress = s.PictureAddress,
+                        DOB = s.DOB,
+                        Age = SitterEligibilityHelper.ComputeAge(s.DOB, nowUtc),
+                        Gender = g,
+                        AvailabilityStatus = string.IsNullOrWhiteSpace(s.AvailabilityStatus) ? SitterEligibilityHelper.StatusAvailable : s.AvailabilityStatus,
+                        City = query.City
+                    });
+                }
+
+                if (query.Latitude.HasValue && query.Longitude.HasValue && candidates.Count > 0)
+                {
+                    var candIds = string.Join(",", candidates.Select(c => c.Sitter_ID));
+                    var geoRows = _db.Database.SqlQuery<SitterAvailabilityCoordsDto>(
+                        "SELECT Availability_ID, Sitter_ID, Latitude, Longitude, RadiusKm FROM SitterAvailability WHERE IsDeleted = 0 AND Sitter_ID IN (" + candIds + ")").ToList();
+                    if (_featureEnabled)
+                    {
+                        geoRows.AddRange(_db.Database.SqlQuery<SitterAvailabilityCoordsDto>(
+                            "SELECT Rule_ID AS Availability_ID, Sitter_ID, Latitude, Longitude, RadiusKm FROM SitterRecurringRule WHERE IsDeleted = 0 AND IsActive = 1 AND Sitter_ID IN (" + candIds + ")").ToList());
+                    }
+
+                    var geoBySitter = geoRows.Where(r => r.Sitter_ID.HasValue)
+                        .GroupBy(r => r.Sitter_ID.Value)
+                        .ToDictionary(g => g.Key, g => g.ToList());
+
+                    candidates = candidates.Where(c =>
+                    {
+                        if (!geoBySitter.TryGetValue(c.Sitter_ID, out var rows) || rows.Count == 0)
+                            return true;
+                        var withCoords = rows.Where(r => r.Latitude.HasValue && r.Longitude.HasValue).ToList();
+                        if (withCoords.Count == 0)
+                            return true;
+                        double? shortest = null;
+                        foreach (var r in withCoords)
+                        {
+                            double d = GeoHelper.HaversineDistanceKm(query.Latitude.Value, query.Longitude.Value, r.Latitude.Value, r.Longitude.Value);
+                            if (r.RadiusKm.HasValue && d <= r.RadiusKm.Value)
+                            {
+                                if (!shortest.HasValue || d < shortest.Value)
+                                    shortest = d;
+                            }
+                        }
+                        if (withCoords.All(r => !r.RadiusKm.HasValue))
+                            return true;
+                        if (!shortest.HasValue)
+                            return false;
+                        c.DistanceKm = Math.Round(shortest.Value, 1);
+                        return true;
+                    }).ToList();
+                }
+            }
+
+            if (candidates.Count == 0)
+                return new List<RecommendedSitterDto>();
+
+            var finalIds = candidates.Select(c => c.Sitter_ID).ToList();
+            string sitterRole = UserRole.Sitter.ToDisplayString();
+            string completedStatus = JobStatus.Completed.ToDisplayString();
+            DateTime today = DateTime.Today;
+
+            var reviewStats = _db.Reviews
+                .Where(r => !r.IsDeleted && r.ReviewForRole == sitterRole && finalIds.Contains(r.ReviewFor_ID))
+                .GroupBy(r => r.ReviewFor_ID)
+                .Select(g => new { SitterId = g.Key, Avg = g.Average(r => (double)r.Rating), Count = g.Count() })
+                .ToDictionary(x => x.SitterId, x => x);
+
+            var completedBySitter = _db.Jobs
+                .Where(j => !j.IsDeleted && j.Parent_ID == parentId && j.AssignedSitter_ID.HasValue && finalIds.Contains(j.AssignedSitter_ID.Value) && j.Status == completedStatus)
+                .GroupBy(j => j.AssignedSitter_ID.Value)
+                .Select(g => new { SitterId = g.Key, Count = g.Count() })
+                .ToDictionary(x => x.SitterId, x => x.Count);
+
+            HashSet<int> sittersWithUpcomingAvail = null;
+            if (!hasWindow)
+            {
+                var oneOffDates = _db.SitterAvailabilities
+                    .Where(sa => !sa.IsDeleted && sa.Sitter_ID.HasValue && finalIds.Contains(sa.Sitter_ID.Value) && sa.AvailableDate.HasValue && sa.AvailableDate >= today)
+                    .Select(sa => new { SitterId = sa.Sitter_ID.Value, Date = sa.AvailableDate.Value })
+                    .ToList();
+
+                DateTime horizonEnd = today.AddDays(90);
+                if (oneOffDates.Any())
+                {
+                    var maxOneOff = oneOffDates.Max(x => x.Date).Date;
+                    if (maxOneOff > horizonEnd) horizonEnd = maxOneOff;
+                }
+
+                var daysOffMap = SitterDayOffHelper.GetDaysOffMap(_db, finalIds, today, horizonEnd);
+                sittersWithUpcomingAvail = new HashSet<int>(
+                    oneOffDates
+                        .Where(x => !daysOffMap.Contains((x.SitterId, x.Date.Date)))
+                        .Select(x => x.SitterId));
+
+                if (_featureEnabled && finalIds.Count > 0)
+                {
+                    var recRules = GetActiveRecurringRules(finalIds, today, horizonEnd);
+                    foreach (var group in recRules.GroupBy(r => r.SitterId))
+                    {
+                        if (sittersWithUpcomingAvail.Contains(group.Key)) continue;
+                        bool hasEligibleDate = false;
+                        foreach (var rule in group)
+                        {
+                            var start = rule.EffectiveStart.Date > today ? rule.EffectiveStart.Date : today;
+                            var end = rule.EffectiveEnd.Date < horizonEnd ? rule.EffectiveEnd.Date : horizonEnd;
+                            if (end < start) continue;
+
+                            int offset = ((rule.Weekday - (int)start.DayOfWeek) + 7) % 7;
+                            for (var d = start.AddDays(offset); d <= end; d = d.AddDays(7))
+                            {
+                                if (!daysOffMap.Contains((group.Key, d)))
+                                {
+                                    hasEligibleDate = true;
+                                    break;
+                                }
+                            }
+                            if (hasEligibleDate) break;
+                        }
+                        if (hasEligibleDate)
+                            sittersWithUpcomingAvail.Add(group.Key);
+                    }
+                }
+            }
+
+            bool hasEligibilityFilter = query.MinAge.HasValue || query.MaxAge.HasValue || !string.IsNullOrWhiteSpace(normalizedGenderPref);
+            var results = new List<RecommendedSitterDto>();
+
+            foreach (var c in candidates)
+            {
+                double score = 0.0;
+                var reasons = new List<string>();
+
+                bool hasAvail;
+                if (hasWindow)
+                {
+                    hasAvail = c.AvailableCount > 0;
+                    if (c.TotalRequestedCount > 0 && c.AvailableCount > 0)
+                    {
+                        score += 30.0 * ((double)c.AvailableCount / c.TotalRequestedCount);
+                        reasons.Add($"Available for {c.AvailableCount} of {c.TotalRequestedCount} requested period(s)");
+                    }
+                }
+                else
+                {
+                    hasAvail = sittersWithUpcomingAvail != null && sittersWithUpcomingAvail.Contains(c.Sitter_ID);
+                    if (hasAvail)
+                    {
+                        score += 20.0;
+                        reasons.Add("Has upcoming availability");
+                    }
+                }
+
+                if (c.DistanceKm.HasValue)
+                {
+                    double geoPts = 20.0 * Math.Max(0.0, 1.0 - (c.DistanceKm.Value / 25.0));
+                    score += geoPts;
+                    reasons.Add($"{c.DistanceKm.Value:0.0} km away");
+                }
+
+                decimal avgRating = 0m;
+                int reviewsCount = 0;
+                if (reviewStats.TryGetValue(c.Sitter_ID, out var stat) && stat.Count > 0)
+                {
+                    avgRating = Math.Round((decimal)stat.Avg, 2);
+                    reviewsCount = stat.Count;
+                    score += (stat.Avg / 5.0) * 20.0 + Math.Min(5.0, stat.Count);
+                    reasons.Add($"Rated {avgRating:0.0} ★ ({reviewsCount} {(reviewsCount == 1 ? "review" : "reviews")})");
+                }
+
+                int completedCount = completedBySitter.TryGetValue(c.Sitter_ID, out var cc) ? cc : 0;
+                if (completedCount > 0)
+                {
+                    score += Math.Min(15.0, completedCount * 5.0);
+                    reasons.Add($"Completed {completedCount} past {(completedCount == 1 ? "booking" : "bookings")} with you");
+                }
+
+                bool isFav = favoriteIds.Contains(c.Sitter_ID);
+                if (isFav)
+                {
+                    score += 10.0;
+                    reasons.Add("In your favorites");
+                }
+
+                if (hasEligibilityFilter)
+                    reasons.Add("Matches your age/gender preferences");
+
+                if (reasons.Count == 0)
+                    reasons.Add("Active verified caregiver profile");
+
+                results.Add(new RecommendedSitterDto
+                {
+                    Sitter_ID = c.Sitter_ID,
+                    FullName = c.FullName,
+                    HourlyRate = c.HourlyRate,
+                    ExperienceYears = c.ExperienceYears,
+                    PictureAddress = c.PictureAddress,
+                    Rating = avgRating,
+                    ReviewsCount = reviewsCount,
+                    EmailAddress = c.EmailAddress,
+                    PhoneNumber = c.PhoneNumber,
+                    DOB = c.DOB,
+                    Age = c.Age,
+                    Gender = c.Gender,
+                    AvailabilityStatus = c.AvailabilityStatus,
+                    IsBlockedByParent = false,
+                    City = c.City,
+                    DistanceKm = c.DistanceKm,
+                    IsCommitted = c.IsCommitted,
+                    AvailableCount = c.AvailableCount,
+                    BookedCount = c.BookedCount,
+                    UnavailableCount = c.UnavailableCount,
+                    TotalRequestedCount = c.TotalRequestedCount,
+                    AvailableDateCount = c.AvailableDateCount,
+                    TotalRequestedDateCount = c.TotalRequestedDateCount,
+                    AvailabilitySummary = c.AvailabilitySummary,
+                    AvailabilityBreakdown = c.AvailabilityBreakdown,
+                    RecommendationScore = Math.Round(score, 1),
+                    IsFavorite = isFav,
+                    CompletedBookingsWithParent = completedCount,
+                    HasAvailability = hasAvail,
+                    MatchReasons = reasons
+                });
+            }
+
+            return results
+                .OrderByDescending(r => r.RecommendationScore)
+                .ThenByDescending(r => r.Rating)
+                .ThenByDescending(r => r.CompletedBookingsWithParent)
+                .ThenByDescending(r => r.ExperienceYears)
+                .ThenBy(r => r.Sitter_ID)
+                .Take(limit)
+                .ToList();
         }
 
         private sealed class RecurringSlotRow

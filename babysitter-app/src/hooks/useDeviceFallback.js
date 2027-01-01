@@ -56,6 +56,7 @@ export default function useDeviceFallback({ credential }) {
     setFallbackState({
       active: false,
       alertId: null,
+      manualRequestId: null,
       childName: '',
       mediaAvailable: false,
       streamUrl: null,
@@ -67,23 +68,25 @@ export default function useDeviceFallback({ credential }) {
   }, []);
 
   const handleEnded = useCallback(async () => {
-    if (!fallbackState.alertId) return;
+    if (!fallbackState.alertId && !fallbackState.manualRequestId) return;
     try {
       await deviceReportFallbackStatus({
         alertId: fallbackState.alertId,
+        manualRequestId: fallbackState.manualRequestId,
         status: 'Completed',
       });
     } catch {
       /* Telemetry is best-effort */
     }
     dismissFallback();
-  }, [fallbackState.alertId, dismissFallback]);
+  }, [fallbackState.alertId, fallbackState.manualRequestId, dismissFallback]);
 
   const handleError = useCallback(async (err) => {
-    if (!fallbackState.alertId) return;
+    if (!fallbackState.alertId && !fallbackState.manualRequestId) return;
     try {
       await deviceReportFallbackStatus({
         alertId: fallbackState.alertId,
+        manualRequestId: fallbackState.manualRequestId,
         status: 'Failed',
         reason: err?.message || 'Media playback error',
       });
@@ -91,7 +94,7 @@ export default function useDeviceFallback({ credential }) {
       /* Telemetry is best-effort */
     }
     dismissFallback();
-  }, [fallbackState.alertId, dismissFallback]);
+  }, [fallbackState.alertId, fallbackState.manualRequestId, dismissFallback]);
 
   const playFallbackManually = useCallback(async () => {
     if (!mediaElementRef.current) return;
@@ -99,16 +102,17 @@ export default function useDeviceFallback({ credential }) {
       mediaElementRef.current.muted = false;
       await mediaElementRef.current.play();
       setFallbackState((prev) => ({ ...prev, isPlaying: true, autoplayBlocked: false }));
-      if (fallbackState.alertId) {
+      if (fallbackState.alertId || fallbackState.manualRequestId) {
         await deviceReportFallbackStatus({
           alertId: fallbackState.alertId,
+          manualRequestId: fallbackState.manualRequestId,
           status: 'Started',
         });
       }
     } catch (err) {
       handleError(err);
     }
-  }, [fallbackState.alertId, handleError]);
+  }, [fallbackState.alertId, fallbackState.manualRequestId, handleError]);
 
   // Polling loop for pending fallback
   useEffect(() => {
@@ -122,7 +126,8 @@ export default function useDeviceFallback({ credential }) {
         if (!data?.hasPending || !mountedRef.current) return;
 
         busyRef.current = true;
-        const alertId = data.alertId;
+        const alertId = data.alertId || null;
+        const manualRequestId = data.manualRequestId || null;
         const childName = data.childName || 'Baby';
         const mediaAvailable = Boolean(data.mediaAvailable);
         const contentType = data.contentType || 'video/mp4';
@@ -131,6 +136,7 @@ export default function useDeviceFallback({ credential }) {
           setFallbackState({
             active: true,
             alertId,
+            manualRequestId,
             childName,
             mediaAvailable: false,
             streamUrl: null,
@@ -144,6 +150,7 @@ export default function useDeviceFallback({ credential }) {
           try {
             await deviceReportFallbackStatus({
               alertId,
+              manualRequestId,
               status: 'Failed',
               reason: 'No soothing recording configured on server.',
             });
@@ -160,7 +167,7 @@ export default function useDeviceFallback({ credential }) {
 
         // Valid media exists: fetch securely via authenticated header (X-Monitor-Device)
         try {
-          const mediaBlob = await deviceFetchFallbackMediaBlob(alertId);
+          const mediaBlob = await deviceFetchFallbackMediaBlob(alertId, manualRequestId);
           if (!mountedRef.current) return;
           if (!mediaBlob || mediaBlob.size === 0) {
             throw new Error('Retrieved soothing media stream is empty.');
@@ -175,6 +182,7 @@ export default function useDeviceFallback({ credential }) {
           setFallbackState({
             active: true,
             alertId,
+            manualRequestId,
             childName,
             mediaAvailable: true,
             streamUrl: blobUrl,
@@ -188,6 +196,7 @@ export default function useDeviceFallback({ credential }) {
           setFallbackState({
             active: true,
             alertId,
+            manualRequestId,
             childName,
             mediaAvailable: false,
             streamUrl: null,
@@ -199,6 +208,7 @@ export default function useDeviceFallback({ credential }) {
           try {
             await deviceReportFallbackStatus({
               alertId,
+              manualRequestId,
               status: 'Failed',
               reason: mediaErr?.message || 'Authenticated media fetch failed',
             });

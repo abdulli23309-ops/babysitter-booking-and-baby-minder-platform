@@ -176,6 +176,9 @@ namespace WebApplication2.Services.Implementations
                         $"FamilyEscalationLock:{familyId}");
                 }
 
+                const int StaleFallbackMinutes = 10;
+                var nowUtc = DateTime.UtcNow;
+
                 var existing = _db.Database.SqlQuery<EscalationStateRow>(
                     "SELECT Escalation_ID, Alert_ID, Child_ID, Job_ID, Family_ID, CurrentStage, CurrentContactUserId, " +
                     "       StageStartedAtUtc, StageDueAtUtc, AcknowledgedByUserId, AcknowledgedAtUtc, IsFallbackActive, " +
@@ -187,15 +190,55 @@ namespace WebApplication2.Services.Implementations
 
                 if (existing != null)
                 {
-                    tx.Commit();
-                    return MapEscalationState(existing, callerUserId);
+                    bool isSameAlert = existing.Alert_ID == alertId;
+                    bool isActivelyEscalating = string.Equals(existing.Status, "Escalating", StringComparison.OrdinalIgnoreCase);
+                    bool isFreshFallback =
+                        string.Equals(existing.Status, "UnacknowledgedFallback", StringComparison.OrdinalIgnoreCase) &&
+                        existing.UpdatedAtUtc >= nowUtc.AddMinutes(-StaleFallbackMinutes);
+
+                    if (isSameAlert || isActivelyEscalating || isFreshFallback)
+                    {
+                        tx.Commit();
+                        return MapEscalationState(existing, callerUserId);
+                    }
+
+                    // Stale UnacknowledgedFallback row: supersede safely while preserving all history rows.
+                    _db.Database.ExecuteSqlCommand(
+                        "UPDATE CryEscalationState SET Status = 'Superseded', IsFallbackActive = 0, UpdatedAtUtc = @p0 " +
+                        "WHERE Escalation_ID = @p1 AND Status = 'UnacknowledgedFallback'",
+                        nowUtc, existing.Escalation_ID);
+
+                    ReleaseFallbackClaimsForEscalation(existing.Escalation_ID, nowUtc);
+
+                    _db.Database.ExecuteSqlCommand(
+                        "INSERT INTO CryEscalationHistory (Escalation_ID, Alert_ID, Stage, TargetUserId, NotificationSentAtUtc, ActionTaken, ActionAtUtc, IsDeleted) " +
+                        "VALUES (@p0, @p1, @p2, @p3, @p4, 'Superseded', @p4, 0)",
+                        existing.Escalation_ID, existing.Alert_ID, existing.CurrentStage, existing.CurrentContactUserId ?? motherParentId, nowUtc);
                 }
 
-                var nowUtc = DateTime.UtcNow;
                 var sequence = BuildEscalationSequence(familyId, childId, child.Parent_ID);
-                var firstContact = sequence.FirstOrDefault();
-                int firstUserId = firstContact?.ParentId ?? motherParentId;
-                int stage1TimeoutSeconds = firstContact?.TimeoutSeconds ?? ResolveFamilyTimeoutSeconds(familyId);
+                List<SequenceContact> stage1Parents;
+                using (var familyService = new FamilyService(_db, ownsContext: false))
+                {
+                    stage1Parents = familyService.ResolveParentContactsForChild(familyId, childId, child.Parent_ID)
+                        .GroupBy(p => p.ParentId)
+                        .Select(g => new SequenceContact { ParentId = g.Key, TimeoutSeconds = g.First().TimeoutSeconds })
+                        .ToList();
+                }
+
+                if (stage1Parents.Count == 0)
+                {
+                    stage1Parents.Add(new SequenceContact
+                    {
+                        ParentId = sequence.FirstOrDefault()?.ParentId ?? motherParentId,
+                        TimeoutSeconds = sequence.FirstOrDefault()?.TimeoutSeconds ?? ResolveFamilyTimeoutSeconds(familyId)
+                    });
+                }
+
+                int firstUserId = stage1Parents[0].ParentId;
+                int stage1TimeoutSeconds = stage1Parents[0].TimeoutSeconds > 0
+                    ? stage1Parents[0].TimeoutSeconds
+                    : ResolveFamilyTimeoutSeconds(familyId);
                 var dueUtc = nowUtc.AddSeconds(stage1TimeoutSeconds);
 
                 int escalationId = _db.Database.SqlQuery<int>(
@@ -207,19 +250,21 @@ namespace WebApplication2.Services.Implementations
                     "SELECT CAST(SCOPE_IDENTITY() AS INT);",
                     alertId, childId, (object)jobId ?? DBNull.Value, familyId, firstUserId, nowUtc, dueUtc).Single();
 
-                // Record history for Stage 1 (first contact in configured sequence)
-                _db.Database.ExecuteSqlCommand(
-                    "INSERT INTO CryEscalationHistory (Escalation_ID, Alert_ID, Stage, TargetUserId, NotificationSentAtUtc, ActionTaken, ActionAtUtc, IsDeleted) " +
-                    "VALUES (@p0, @p1, 1, @p2, @p3, 'Notified', NULL, 0)",
-                    escalationId, alertId, firstUserId, nowUtc);
-
+                // Simultaneous Stage 1 notification for Primary Parent AND approved Co-Parent(s).
                 string childName = !string.IsNullOrWhiteSpace(child.ChildName) ? child.ChildName : "Your baby";
                 string stage1Msg = isTest
-                    ? $"🧪 [TEST] Cry Alert (Stage 1): {childName} is crying! (Simulated Test Escalation)"
-                    : $"🚨 Cry Alert (Stage 1): {childName} is crying! Please check in immediately.";
-                InsertNotification(firstUserId, "Parent",
-                    stage1Msg,
-                    "CryAlertStage1", alertId);
+                    ? $"🧪 [TEST] Cry Video-Call Prompt (Stage 1): {childName} is crying! Tap to join live nursery monitoring."
+                    : $"🚨 Cry Video-Call Prompt (Stage 1): {childName} is crying! Tap to join live nursery monitoring.";
+
+                foreach (var parentContact in stage1Parents)
+                {
+                    _db.Database.ExecuteSqlCommand(
+                        "INSERT INTO CryEscalationHistory (Escalation_ID, Alert_ID, Stage, TargetUserId, NotificationSentAtUtc, ActionTaken, ActionAtUtc, IsDeleted) " +
+                        "VALUES (@p0, @p1, 1, @p2, @p3, 'Notified', NULL, 0)",
+                        escalationId, alertId, parentContact.ParentId, nowUtc);
+
+                    InsertNotification(parentContact.ParentId, "Parent", stage1Msg, "CryAlertStage1", alertId);
+                }
 
                 tx.Commit();
 
@@ -265,9 +310,10 @@ namespace WebApplication2.Services.Implementations
                 // Authorize: caller must be a family member or child guardian
                 ValidateCallerEscalationAccess(row.Family_ID, row.Child_ID, callerUserId);
 
-                // Enforce CanApprovePause for Emergency Guardians
-                if (!HasAcknowledgePermission(row.Family_ID, row.Child_ID, callerUserId))
-                    throw new UnauthorizedAccessException("You do not have permission to acknowledge or pause alerts for this child.");
+                // Allow Primary Parent, approved Co-Parent, OR the currently notified active emergency guardian
+                // (without conflating babysitter pause-approval permission CanApprovePause with cry acknowledgement).
+                if (!HasAcknowledgePermission(row.Family_ID, row.Child_ID, callerUserId, row.Status, row.CurrentContactUserId))
+                    throw new UnauthorizedAccessException("You do not have permission to acknowledge this alert.");
 
                 if (string.Equals(row.Status, "Acknowledged", StringComparison.OrdinalIgnoreCase))
                 {
@@ -507,7 +553,21 @@ namespace WebApplication2.Services.Implementations
                         string childName = child?.ChildName ?? "Baby";
 
                         var sequence = BuildEscalationSequence(item.Family_ID, item.Child_ID, child?.Parent_ID);
-                        int nextIndex = item.CurrentStage; // CurrentStage is 1-based; nextIndex is 0-based next step
+                        int parentCount;
+                        using (var familyService = new FamilyService(_db, ownsContext: false))
+                        {
+                            parentCount = familyService.ResolveParentContactsForChild(item.Family_ID, item.Child_ID, child?.Parent_ID)
+                                .Select(p => p.ParentId)
+                                .Distinct()
+                                .Count();
+                        }
+                        if (parentCount <= 0) parentCount = 1;
+
+                        // All parents (Primary + Co-Parent) are notified simultaneously at Stage 1.
+                        // After Stage 1 timeout, escalate one-by-one through emergency guardians only.
+                        int nextIndex = item.CurrentStage == 1
+                            ? parentCount
+                            : parentCount + (item.CurrentStage - 1);
                         var nextContact = (nextIndex >= 0 && nextIndex < sequence.Count) ? sequence[nextIndex] : null;
 
                         if (nextContact != null)
@@ -543,7 +603,7 @@ namespace WebApplication2.Services.Implementations
                                     item.Escalation_ID, item.Alert_ID, targetStage, nextContact.ParentId, nowUtc);
 
                                 InsertNotification(nextContact.ParentId, "Parent",
-                                    $"⚠️ EMERGENCY Cry Escalation (Stage {targetStage}): {childName} is crying and prior contact did not respond! Please check immediately.",
+                                    $"⚠️ EMERGENCY Cry Video-Call Prompt (Stage {targetStage}): {childName} is crying and prior contact did not respond! Tap to join live nursery monitoring.",
                                     $"CryAlertStage{targetStage}", item.Alert_ID);
 
                                 tx.Commit();
@@ -764,7 +824,13 @@ namespace WebApplication2.Services.Implementations
                 CanCurrentCallerAcknowledge = (row.Status == "Escalating" || row.Status == "UnacknowledgedFallback")
                     && HasAcknowledgePermission(row.Family_ID, row.Child_ID, callerUserId),
                 HasSoothingMedia = mediaRow.HasValue && mediaRow.Value > 0,
-                SoothingMediaUrl = (mediaRow.HasValue && mediaRow.Value > 0) ? $"/api/family/children/{row.Child_ID}/soothing-media/stream" : null
+                SoothingMediaUrl = (mediaRow.HasValue && mediaRow.Value > 0) ? $"/api/family/children/{row.Child_ID}/soothing-media/stream" : null,
+                CallPromptStatus = row.Status == "Escalating"
+                    ? "Prompted"
+                    : row.Status == "UnacknowledgedFallback"
+                        ? "TimedOutToFallback"
+                        : row.Status,
+                IsVideoCallConnected = false
             };
         }
 
@@ -839,7 +905,7 @@ namespace WebApplication2.Services.Implementations
             return DefaultStageTimeoutSeconds;
         }
 
-        private bool HasAcknowledgePermission(int familyId, int childId, int callerUserId)
+        private bool HasAcknowledgePermission(int familyId, int childId, int callerUserId, string status = null, int? currentContactUserId = null)
         {
             if (callerUserId <= 0 || childId <= 0) return false;
 
@@ -860,11 +926,19 @@ namespace WebApplication2.Services.Implementations
                 childId, callerUserId, familyId).Single();
             if (isCoParent > 0) return true;
 
-            // 3. Emergency Guardian must explicitly have CanApprovePause = 1 for this child
-            int hasPausePerm = _db.Database.SqlQuery<int>(
-                "SELECT COUNT(1) FROM ChildGuardian WHERE Child_ID = @p0 AND Parent_ID = @p1 AND IsDeleted = 0 AND CanApprovePause = 1",
-                childId, callerUserId).Single();
-            return hasPausePerm > 0;
+            // 3. Emergency Guardian: may acknowledge ONLY when they are the currently notified
+            //    active escalation contact (kept strictly separate from CanApprovePause).
+            bool isActiveEscalation = string.Equals(status, "Escalating", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "UnacknowledgedFallback", StringComparison.OrdinalIgnoreCase);
+            if (isActiveEscalation && currentContactUserId.HasValue && currentContactUserId.Value == callerUserId)
+            {
+                int isAssignedGuardian = _db.Database.SqlQuery<int>(
+                    "SELECT COUNT(1) FROM ChildGuardian WHERE Child_ID = @p0 AND Parent_ID = @p1 AND IsDeleted = 0",
+                    childId, callerUserId).Single();
+                if (isAssignedGuardian > 0) return true;
+            }
+
+            return false;
         }
 
         private void ValidateCallerEscalationAccess(int familyId, int childId, int callerUserId)

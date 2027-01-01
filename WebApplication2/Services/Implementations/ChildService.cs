@@ -29,13 +29,9 @@ namespace WebApplication2.Services.Implementations
             if (parentId <= 0)
                 throw new ArgumentException("Parent ID must be a positive integer.");
 
-            var childIds = _db.Database.SqlQuery<int>(
-                @"SELECT DISTINCT c.Child_ID 
-                  FROM Child c
-                  WHERE c.IsDeleted = 0 
-                    AND (c.Parent_ID = @p0 
-                         OR EXISTS (SELECT 1 FROM ChildGuardian cg WHERE cg.Child_ID = c.Child_ID AND cg.Parent_ID = @p0 AND cg.IsDeleted = 0))",
-                parentId).ToList();
+            var childIds = WebApplication2.Infrastructure.GuardianAccessHelper
+                .GetBookingAuthorizedChildIds(_db, parentId)
+                .ToList();
 
             if (!childIds.Any())
                 return new List<ChildDto>();
@@ -114,12 +110,8 @@ namespace WebApplication2.Services.Implementations
             if (dto.ChildName.Trim().Length > 150)
                 throw new ArgumentException("Child name must not exceed 150 characters.");
 
-            string fileName;
-            if (useDefaultPicture || postedFile == null || postedFile.ContentLength == 0)
-            {
-                fileName = "default_child.jpg";
-            }
-            else
+            string fileName = null;
+            if (!useDefaultPicture && postedFile != null && postedFile.ContentLength > 0)
             {
                 string ext = Path.GetExtension(postedFile.FileName)?.ToLowerInvariant();
                 if (ext != ".jpg" && ext != ".jpeg" && ext != ".png")
@@ -145,7 +137,7 @@ namespace WebApplication2.Services.Implementations
                 DOB = dto.DOB,
                 Gender = dto.Gender ?? "Male",
                 SpecialRequirements = specialRequirements,
-                PictureAddress = "Children/" + fileName,
+                PictureAddress = fileName != null ? "Children/" + fileName : null,
                 GuardianName = dto.GuardianName,
                 GuardianRelation = dto.GuardianRelation,
                 GuardianContact = dto.GuardianContact,
@@ -265,7 +257,7 @@ namespace WebApplication2.Services.Implementations
             }
             else if (useDefaultPicture)
             {
-                child.PictureAddress = "Children/default_child.jpg";
+                child.PictureAddress = null;
             }
 
             _db.SaveChanges();

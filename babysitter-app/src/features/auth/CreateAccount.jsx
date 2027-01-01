@@ -4,6 +4,7 @@ import Button from '../../components/ui/Button';
 import Input from '../../components/ui/Input';
 import BackButton from '../../components/ui/BackButton';
 import { useToast } from '../../components/ui/ToastContext';
+import HomeLocationModal from '../../components/ui/HomeLocationModal';
 import { API } from '../../services/api';
 import styles from './auth-form.module.css';
 
@@ -25,8 +26,9 @@ const CreateAccount = () => {
     password: '',
     confirmPassword: '',
     phoneNumber: '',
-    address: '',
   });
+  const [homeLocation, setHomeLocation] = useState(null);
+  const [homeModalOpen, setHomeModalOpen] = useState(false);
 
   const handleChange = (field, value) => {
     setForm((prev) => ({ ...prev, [field]: value }));
@@ -75,7 +77,18 @@ const CreateAccount = () => {
     fd.append('Username', form.email.split('@')[0]);
     fd.append('Password', form.password);
     fd.append('PhoneNumber', form.phoneNumber);
-    fd.append('Address', form.address || 'Not Provided');
+    if (homeLocation && typeof homeLocation.lat === 'number' && typeof homeLocation.lng === 'number') {
+      fd.append('HomeLatitude', String(homeLocation.lat));
+      fd.append('HomeLongitude', String(homeLocation.lng));
+      if (homeLocation.label) {
+        fd.append('HomeAddressLabel', homeLocation.label);
+        fd.append('Address', homeLocation.label);
+      } else {
+        fd.append('Address', `${homeLocation.lat.toFixed(5)}, ${homeLocation.lng.toFixed(5)}`);
+      }
+    } else {
+      fd.append('Address', 'Not Provided');
+    }
 
     if (profileFileRef.current) {
       fd.append('ProfilePicture', profileFileRef.current);
@@ -179,15 +192,54 @@ const CreateAccount = () => {
             onChange={(e) => handleChange('phoneNumber', e.target.value)}
             disabled={loading}
           />
-          <Input
-            label="Address"
-            name="address"
-            placeholder="Street, City"
-            value={form.address}
-            onChange={(e) => handleChange('address', e.target.value)}
-            disabled={loading}
-          />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+            <span style={{ fontSize: 'var(--font-size-sm)', fontWeight: 600, color: 'var(--color-text)' }}>
+              Home Location (OpenStreetMap)
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              fullWidth
+              disabled={loading}
+              onClick={() => setHomeModalOpen(true)}
+              data-testid="set-home-location-btn"
+            >
+              {homeLocation ? '📍 Change Home Location' : '📍 Set Home Location'}
+            </Button>
+            {homeLocation ? (
+              <div
+                data-testid="selected-home-location-summary"
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: '10px',
+                  background: '#f0fdf4',
+                  border: '1px solid #bbf7d0',
+                  color: '#166534',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                }}
+              >
+                ✓ Home pinned: {homeLocation.label ? `${homeLocation.label} ` : ''}
+                ({homeLocation.lat.toFixed(4)}, {homeLocation.lng.toFixed(4)})
+              </div>
+            ) : (
+              <span style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
+                Optional during sign up — pin your exact home on the map for 1-tap Home search.
+              </span>
+            )}
+          </div>
         </div>
+
+        <HomeLocationModal
+          isOpen={homeModalOpen}
+          initialLocation={homeLocation}
+          onClose={() => setHomeModalOpen(false)}
+          onConfirm={(loc) => {
+            setHomeLocation(loc);
+            setHomeModalOpen(false);
+            showToast('Home location selected.', { type: 'success' });
+          }}
+        />
 
         <label
           style={{

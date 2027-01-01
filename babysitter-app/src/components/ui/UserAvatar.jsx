@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { getAvatarUrl } from '../../utils/imageUtils';
+import { getAvatarUrl, getInitials } from '../../utils/imageUtils';
 
 /**
  * Universal UserAvatar Component — Phase F-UI-11.
  * Loads backend user images through getAvatarUrl.
- * Provides an Iron-Clad Fallback to the First Letter of the name on #FFF5EE / #E8622A
- * whenever the image is missing, 404s, or fails to load.
+ * Provides an Iron-Clad Fallback to the account holder's initials on --color-primary-tint / --color-primary
+ * whenever the image is missing, stock/default, 404s, or fails to load.
  */
 export default function UserAvatar({
   src,
@@ -17,14 +17,17 @@ export default function UserAvatar({
   style = {},
   alt,
 }) {
-  const [hasError, setHasError] = useState(false);
+  const [failedUrl, setFailedUrl] = useState(null);
 
-  const initial = (name?.trim()?.charAt(0) || 'U').toUpperCase();
-  const imageUrl = !hasError ? getAvatarUrl(src, type) : null;
+  const initials = getInitials(name, 'U');
+  const resolvedUrl = getAvatarUrl(src, type);
+  const imageUrl = resolvedUrl && failedUrl !== resolvedUrl ? resolvedUrl : null;
   const borderRadius = shape === 'circle' ? '50%' : '16px';
-  const fontSize = typeof size === 'number' ? Math.max(12, Math.round(size * 0.42)) : '16px';
+  const fontSize = typeof size === 'number'
+    ? Math.max(11, Math.round(size * (initials.length > 1 ? 0.36 : 0.42)))
+    : '14px';
 
-  if (!imageUrl || hasError) {
+  if (!imageUrl) {
     return (
       <div
         className={className}
@@ -43,11 +46,12 @@ export default function UserAvatar({
           justifyContent: 'center',
           userSelect: 'none',
           boxSizing: 'border-box',
+          letterSpacing: '0.02em',
           ...style,
         }}
         aria-label={alt || name}
       >
-        {initial}
+        {initials}
       </div>
     );
   }
@@ -57,7 +61,7 @@ export default function UserAvatar({
       src={imageUrl}
       alt={alt || name}
       className={className}
-      onError={() => setHasError(true)}
+      onError={() => setFailedUrl(resolvedUrl)}
       style={{
         width: size,
         height: size,

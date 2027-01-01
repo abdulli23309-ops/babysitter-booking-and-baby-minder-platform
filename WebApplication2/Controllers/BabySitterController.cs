@@ -83,18 +83,33 @@ namespace WebApplication2.Controllers
                 }
                 if (exp < 0) return BadRequest("ExperienceYears cannot be negative.");
 
+                int? prefMinChildAge = null;
+                int? prefMaxChildAge = null;
+                string minChildAgeStr = httpRequest.Form["PreferredChildMinAgeYears"];
+                string maxChildAgeStr = httpRequest.Form["PreferredChildMaxAgeYears"];
+                string prefChildGender = httpRequest.Form["PreferredChildGender"];
+                if (!string.IsNullOrWhiteSpace(minChildAgeStr))
+                {
+                    if (!int.TryParse(minChildAgeStr, out int minVal))
+                        return BadRequest("PreferredChildMinAgeYears must be a valid integer.");
+                    prefMinChildAge = minVal;
+                }
+                if (!string.IsNullOrWhiteSpace(maxChildAgeStr))
+                {
+                    if (!int.TryParse(maxChildAgeStr, out int maxVal))
+                        return BadRequest("PreferredChildMaxAgeYears must be a valid integer.");
+                    prefMaxChildAge = maxVal;
+                }
+                ChildEligibilityHelper.ValidateChildPreferences(prefMinChildAge, prefMaxChildAge, prefChildGender, out _);
+
                 using (var db = new BabySitterBooking_and_BabyMinderEntities())
                 {
                     if (db.Babysitters.Any(b => b.EmailAddress == email || b.Username == username))
                         return BadRequest("A user with this Email or Username already exists.");
 
-                    // Handle image
-                    string fileName;
-                    if (useDefault || httpRequest.Files.Count == 0)
-                    {
-                        fileName = "default_sitter.jpg"; 
-                    }
-                    else
+                    // Handle image (null when no photo uploaded)
+                    string fileName = null;
+                    if (!useDefault && httpRequest.Files.Count > 0)
                     {
                         var postedFile = httpRequest.Files[0];
                         if (postedFile != null && postedFile.ContentLength > 0)
@@ -111,10 +126,6 @@ namespace WebApplication2.Controllers
                             string fullPath = Path.Combine(folderPath, fileName);
                             postedFile.SaveAs(fullPath);
                         }
-                        else
-                        {
-                            fileName = "default_sitter.jpg";
-                        }
                     }
 
                     var sitter = new Babysitter
@@ -127,13 +138,25 @@ namespace WebApplication2.Controllers
                         DOB = dob,
                         ExperienceYears = exp,
                         HourlyRate = rate,
-                        PictureAddress = "Sitters/" + fileName,
+                        PictureAddress = fileName != null ? "Sitters/" + fileName : null,
                         AvailabilityStatus = "Available",
                         CreatedAt = DateTime.Now
                     };
 
                     db.Babysitters.Add(sitter);
                     db.SaveChanges();
+
+                    string gender = httpRequest.Form["Gender"];
+                    if (!string.IsNullOrWhiteSpace(gender))
+                    {
+                        SitterEligibilityHelper.SetSitterGender(db, sitter.Sitter_ID, gender);
+                    }
+
+                    if (prefMinChildAge.HasValue || prefMaxChildAge.HasValue || !string.IsNullOrWhiteSpace(prefChildGender))
+                    {
+                        ChildEligibilityHelper.SetSitterChildPreferences(
+                            db, sitter.Sitter_ID, prefMinChildAge, prefMaxChildAge, prefChildGender);
+                    }
 
                     return Ok(new { message = "Sitter Registered Successfully" });
                 }
@@ -158,6 +181,29 @@ namespace WebApplication2.Controllers
             {
                 var result = _accountService.GetSitterEarnings(sitterId);
                 return Ok(result);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error: " + ex.Message);
+            }
+        }
+
+        [HttpGet]
+        [Route("earnings/{sitterId}/transactions")]
+        public IHttpActionResult GetEarningsTransactions(int sitterId)
+        {
+            if (sitterId <= 0)
+                return BadRequest("Sitter ID must be a positive integer.");
+
+            if (ClaimsPrincipalHelper.GetRole() != UserRole.Sitter.ToDisplayString() || ClaimsPrincipalHelper.GetUserId() != sitterId)
+                return Content(HttpStatusCode.Forbidden, "Access denied: you may only view your own payment ledger.");
+
+            try
+            {
+                using (var db = new WebApplication2.Models.BabySitterBooking_and_BabyMinderEntities())
+                {
+                    return Ok(PaymentLedgerHelper.GetSitterTransactions(db, sitterId));
+                }
             }
             catch (Exception ex)
             {
@@ -310,6 +356,438 @@ namespace WebApplication2.Controllers
             catch (Exception ex)
             {
                 return BadRequest("Update Error: " + ex.Message);
+            }
+        }
+
+        // ---------------- WORKSTREAM B: GLOBAL AVAILABILITY PAUSE / RESUME ----------------
+        [HttpGet]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("availability-status")]
+        public IHttpActionResult GetAvailabilityStatus()
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                string status = _accountService.GetSitterAvailabilityStatus(currentUserId);
+                return Ok(new
+                {
+                    sitterId = currentUserId,
+                    availabilityStatus = status,
+                    isPaused = SitterEligibilityHelper.IsSitterPaused(status)
+                });
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Content(HttpStatusCode.NotFound, ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error retrieving availability status: " + ex.Message);
+            }
+        }
+
+        [HttpPost]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("availability-status/pause")]
+        public IHttpActionResult PauseAvailability()
+        {
+            return SetAvailabilityStatusInternal(paused: true);
+        }
+
+        [HttpPost]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("availability-status/resume")]
+        public IHttpActionResult ResumeAvailability()
+        {
+            return SetAvailabilityStatusInternal(paused: false);
+        }
+
+        private IHttpActionResult SetAvailabilityStatusInternal(bool paused)
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                string status = _accountService.SetSitterAvailabilityStatus(currentUserId, paused);
+                return Ok(new
+                {
+                    sitterId = currentUserId,
+                    availabilityStatus = status,
+                    isPaused = paused,
+                    message = paused
+                        ? "Availability paused. Existing bookings and schedule rules are preserved."
+                        : "Availability resumed. Your saved schedule is active again."
+                });
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Content(HttpStatusCode.NotFound, ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error updating availability status: " + ex.Message);
+            }
+        }
+
+        // ---------------- PHASE 7: AUTHORITATIVE WORK AREA & RADIUS ----------------
+        [HttpGet]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("work-area")]
+        public IHttpActionResult GetWorkArea()
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var wa = SitterWorkAreaHelper.GetWorkArea(db, currentUserId);
+                    return Ok(wa);
+                }
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error retrieving work area: " + ex.Message);
+            }
+        }
+
+        [HttpPut]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("work-area")]
+        public IHttpActionResult SaveWorkArea([FromBody] UpdateSitterWorkAreaDto dto)
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+            if (dto == null)
+                return BadRequest("Work-area data is required.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var saved = SitterWorkAreaHelper.SaveWorkArea(db, currentUserId, dto.City, dto.Latitude, dto.Longitude, dto.RadiusKm);
+                    return Ok(saved);
+                }
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Content(HttpStatusCode.NotFound, ex.Message);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error saving work area: " + ex.Message);
+            }
+        }
+
+        // ---------------- PHASE 5D (G5/G6): INDIVIDUAL CALENDAR DAYS OFF ----------------
+        [HttpGet]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("days-off")]
+        public IHttpActionResult GetDaysOff([FromUri] string from = null, [FromUri] string to = null)
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            DateTime? fromDate = null;
+            DateTime? toDate = null;
+            if (!string.IsNullOrWhiteSpace(from))
+            {
+                if (!SitterDayOffHelper.TryParseDateOnly(from, out var parsedFrom))
+                    return BadRequest("Invalid 'from' date. Use yyyy-MM-dd.");
+                fromDate = parsedFrom;
+            }
+            if (!string.IsNullOrWhiteSpace(to))
+            {
+                if (!SitterDayOffHelper.TryParseDateOnly(to, out var parsedTo))
+                    return BadRequest("Invalid 'to' date. Use yyyy-MM-dd.");
+                toDate = parsedTo;
+            }
+            if (fromDate.HasValue && toDate.HasValue && toDate.Value < fromDate.Value)
+                return BadRequest("'to' date cannot be earlier than 'from' date.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var items = SitterDayOffHelper.GetDaysOff(db, currentUserId, fromDate, toDate);
+                    return Ok(new
+                    {
+                        sitterId = currentUserId,
+                        daysOff = items
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error retrieving days off: " + ex.Message);
+            }
+        }
+
+        [HttpPost]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("days-off")]
+        public IHttpActionResult AddDayOff([FromBody] AddDayOffRequestDto dto)
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            if (dto == null || !SitterDayOffHelper.TryParseDateOnly(dto.OffDate, out var offDate))
+                return BadRequest("A valid 'offDate' in yyyy-MM-dd format is required.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var result = SitterDayOffHelper.AddDayOff(db, currentUserId, offDate, dto.Reason);
+                    return Ok(new
+                    {
+                        dayOff = result.DayOff,
+                        alreadyMarked = result.AlreadyMarked,
+                        message = result.AlreadyMarked
+                            ? $"Day off for {result.DayOff.OffDate} is already marked."
+                            : $"Marked {result.DayOff.OffDate} as a day off. Your regular schedule will automatically apply again after this date."
+                    });
+                }
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Content(HttpStatusCode.NotFound, ex.Message);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Content(HttpStatusCode.Conflict, ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error saving day off: " + ex.Message);
+            }
+        }
+
+        [HttpDelete]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("days-off/{offDate}")]
+        public IHttpActionResult RemoveDayOff(string offDate)
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            if (!SitterDayOffHelper.TryParseDateOnly(offDate, out var parsedDate))
+                return BadRequest("A valid date in yyyy-MM-dd format is required.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    bool removed = SitterDayOffHelper.RemoveDayOff(db, currentUserId, parsedDate);
+                    if (!removed)
+                        return Content(HttpStatusCode.NotFound, $"No day off found for {parsedDate:yyyy-MM-dd}.");
+
+                    return Ok(new
+                    {
+                        offDate = parsedDate.ToString("yyyy-MM-dd"),
+                        removed = true,
+                        message = $"Removed day off for {parsedDate:yyyy-MM-dd}. Regular availability is active for this date."
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error removing day off: " + ex.Message);
+            }
+        }
+
+        // ---------------- INDIVIDUAL DATE-SPECIFIC CUSTOM AVAILABILITY INTERVALS ----------------
+        [HttpGet]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("custom-dates")]
+        public IHttpActionResult GetCustomDateIntervals([FromUri] string from = null, [FromUri] string to = null)
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            DateTime? fromDate = null;
+            DateTime? toDate = null;
+            if (!string.IsNullOrWhiteSpace(from))
+            {
+                if (!SitterDayOffHelper.TryParseDateOnly(from, out var parsedFrom))
+                    return BadRequest("Invalid 'from' date. Use yyyy-MM-dd.");
+                fromDate = parsedFrom;
+            }
+            if (!string.IsNullOrWhiteSpace(to))
+            {
+                if (!SitterDayOffHelper.TryParseDateOnly(to, out var parsedTo))
+                    return BadRequest("Invalid 'to' date. Use yyyy-MM-dd.");
+                toDate = parsedTo;
+            }
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var intervals = SitterCustomDateIntervalHelper.GetIntervals(db, currentUserId, fromDate, toDate);
+                    return Ok(new { sitterId = currentUserId, intervals });
+                }
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error retrieving individual-date availability: " + ex.Message);
+            }
+        }
+
+        [HttpPost]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("custom-dates")]
+        public IHttpActionResult SaveCustomDateInterval([FromBody] SaveCustomDateIntervalRequestDto dto)
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            if (dto == null)
+                return BadRequest("Request body is required.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var saved = SitterCustomDateIntervalHelper.SaveInterval(db, currentUserId, dto);
+                    return Ok(new
+                    {
+                        interval = saved,
+                        message = $"Saved individual-date availability for {saved.AvailableDate} ({saved.StartTime}–{saved.EndTime})."
+                    });
+                }
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Content(HttpStatusCode.NotFound, ex.Message);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Content(HttpStatusCode.Conflict, ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error saving individual-date availability: " + ex.Message);
+            }
+        }
+
+        [HttpPost]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("custom-dates/upcoming")]
+        public IHttpActionResult SaveUpcomingDayAvailability([FromBody] SaveUpcomingDayAvailabilityRequestDto dto)
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            if (dto == null || string.IsNullOrWhiteSpace(dto.Weekday))
+                return BadRequest("A valid 'weekday' name is required.");
+
+            try
+            {
+                if (!SitterCustomDateIntervalHelper.TryParseTime(dto.EndTime, out var parsedEnd))
+                    return BadRequest("A valid 'endTime' in HH:mm format is required.");
+
+                var resolvedDate = SitterCustomDateIntervalHelper.ResolveNextUpcomingDate(
+                    dto.Weekday,
+                    DateTime.Now,
+                    parsedEnd);
+
+                var mapped = new SaveCustomDateIntervalRequestDto
+                {
+                    AvailableDate = resolvedDate.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                    StartTime = dto.StartTime,
+                    EndTime = dto.EndTime,
+                    City = dto.City,
+                    Latitude = dto.Latitude,
+                    Longitude = dto.Longitude,
+                    RadiusKm = dto.RadiusKm,
+                    HourlyRate = dto.HourlyRate
+                };
+
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    var saved = SitterCustomDateIntervalHelper.SaveInterval(db, currentUserId, mapped);
+                    return Ok(new
+                    {
+                        interval = saved,
+                        resolvedDate = saved.AvailableDate,
+                        weekday = resolvedDate.DayOfWeek.ToString(),
+                        message = $"Saved one-time availability for upcoming {resolvedDate.DayOfWeek} ({saved.AvailableDate}, {saved.StartTime}–{saved.EndTime}). It will not repeat weekly."
+                    });
+                }
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Content(HttpStatusCode.Conflict, ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error saving upcoming-day availability: " + ex.Message);
+            }
+        }
+
+        [HttpDelete]
+        [SessionAuthorize(Roles = "Sitter")]
+        [Route("custom-dates/{intervalId:int}")]
+        public IHttpActionResult DeleteCustomDateInterval(int intervalId)
+        {
+            int currentUserId = ClaimsPrincipalHelper.GetUserId();
+            if (currentUserId <= 0)
+                return Content(HttpStatusCode.Unauthorized, "Not authenticated.");
+
+            try
+            {
+                using (var db = new BabySitterBooking_and_BabyMinderEntities())
+                {
+                    bool removed = SitterCustomDateIntervalHelper.DeleteInterval(db, currentUserId, intervalId);
+                    if (!removed)
+                        return Content(HttpStatusCode.NotFound, $"Individual-date availability {intervalId} not found.");
+
+                    return Ok(new
+                    {
+                        intervalId,
+                        removed = true,
+                        message = "Individual-date availability removed."
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                return BadRequest("Error deleting individual-date availability: " + ex.Message);
             }
         }
 

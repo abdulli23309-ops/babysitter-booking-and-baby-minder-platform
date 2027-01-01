@@ -21,37 +21,13 @@ const getInitials = (name) => {
   return name.substring(0, 2).toUpperCase() || 'PK';
 };
 
-const DEFAULT_TESTIMONIALS = [
-  {
-    id: 1,
-    name: 'Ali Khan',
-    date: 'Apr 23, 2026',
-    rating: 5.0,
-    comment: 'Nawab was absolutely wonderful with our baby! Very professional and caring.',
-  },
-  {
-    id: 2,
-    name: 'Sara Ahmed',
-    date: 'Apr 21, 2026',
-    rating: 4.0,
-    comment: 'Good sitter, arrived on time and handled everything well.',
-  },
-  {
-    id: 3,
-    name: 'Usman Tariq',
-    date: 'Apr 19, 2026',
-    rating: 5.0,
-    comment: 'Very patient, attentive, and dependable. Highly recommend for toddlers!',
-  },
-];
-
 export default function Ratings() {
   const navigate = useNavigate();
   const { userId } = useAuth();
   const toast = useToast();
 
   const [reviews, setReviews] = useState([]);
-  const [avgRating, setAvgRating] = useState(4.93);
+  const [avgRating, setAvgRating] = useState(0);
   const [loading, setLoading] = useState(() => Boolean(userId));
   const [refreshing, setRefreshing] = useState(false);
 
@@ -62,14 +38,14 @@ export default function Ratings() {
       const list = Array.isArray(data) && data.length > 0 ? data : [];
       setReviews(list);
       if (list.length > 0) {
-        const total = list.reduce((sum, r) => sum + (Number(r.Rating) || 5), 0);
+        const total = list.reduce((sum, r) => sum + (Number(r.Rating) || 0), 0);
         setAvgRating(Number((total / list.length).toFixed(2)));
       } else {
-        setAvgRating(4.93);
+        setAvgRating(0);
       }
     } catch {
       setReviews([]);
-      setAvgRating(4.93);
+      setAvgRating(0);
     }
   }, [userId]);
 
@@ -86,16 +62,16 @@ export default function Ratings() {
           const list = Array.isArray(data) && data.length > 0 ? data : [];
           setReviews(list);
           if (list.length > 0) {
-            const total = list.reduce((sum, r) => sum + (Number(r.Rating) || 5), 0);
+            const total = list.reduce((sum, r) => sum + (Number(r.Rating) || 0), 0);
             setAvgRating(Number((total / list.length).toFixed(2)));
           } else {
-            setAvgRating(4.93);
+            setAvgRating(0);
           }
         }
       } catch {
         if (!ignore) {
           setReviews([]);
-          setAvgRating(4.93);
+          setAvgRating(0);
         }
       } finally {
         if (!ignore) {
@@ -133,7 +109,7 @@ export default function Ratings() {
           comment,
         };
       })
-    : DEFAULT_TESTIMONIALS;
+    : [];
 
   return (
     <div className={styles.ratingsContainer}>
@@ -176,15 +152,17 @@ export default function Ratings() {
         <>
           {/* Hero Score Card: Frame 8_2 */}
           <section className={styles.heroCard} aria-label="Overall Rating">
-            <h2 className={styles.scoreNumber}>{avgRating ? avgRating.toFixed(2) : '4.93'}</h2>
+            <h2 className={styles.scoreNumber}>{avgRating > 0 ? avgRating.toFixed(2) : '0.00'}</h2>
             <div className={styles.starsRow}>
               {[1, 2, 3, 4, 5].map((s) => (
-                <StarIcon key={s} filled={s <= Math.round(avgRating || 5)} />
+                <StarIcon key={s} filled={s <= Math.round(avgRating)} />
               ))}
             </div>
-            <span className={styles.heroSubtext}>★ Exceptional rating from parents</span>
+            <span className={styles.heroSubtext}>
+              {reviews.length > 0 ? '★ Rating from parents' : 'No parent reviews yet'}
+            </span>
             <span className={styles.reviewCountSub}>
-              Based on {reviews.length > 0 ? reviews.length : 12} parent reviews
+              Based on {reviews.length} parent review{reviews.length === 1 ? '' : 's'}
             </span>
           </section>
 

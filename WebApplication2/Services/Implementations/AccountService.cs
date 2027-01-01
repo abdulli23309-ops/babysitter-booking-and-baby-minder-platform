@@ -233,6 +233,66 @@ namespace WebApplication2.Services.Implementations
                 sitter.HourlyRate = dto.HourlyRate;
 
             _db.SaveChanges();
+
+            if (dto.Gender != null)
+            {
+                SitterEligibilityHelper.SetSitterGender(_db, sitterId, dto.Gender);
+            }
+
+            bool updateChildPrefs = dto.PreferredChildMinAgeYears.HasValue
+                || dto.PreferredChildMaxAgeYears.HasValue
+                || dto.PreferredChildGender != null
+                || dto.ClearChildMinAge
+                || dto.ClearChildMaxAge;
+            bool updateMultiChild = dto.AcceptsMultipleChildren.HasValue || dto.MaxChildrenPerBooking.HasValue;
+
+            if (updateChildPrefs || updateMultiChild)
+            {
+                ChildEligibilityHelper.SetSitterChildPreferences(
+                    _db,
+                    sitterId,
+                    dto.ClearChildMinAge ? (int?)null : dto.PreferredChildMinAgeYears,
+                    dto.ClearChildMaxAge ? (int?)null : dto.PreferredChildMaxAgeYears,
+                    dto.PreferredChildGender,
+                    updateMinAge: dto.ClearChildMinAge || dto.PreferredChildMinAgeYears.HasValue,
+                    updateMaxAge: dto.ClearChildMaxAge || dto.PreferredChildMaxAgeYears.HasValue,
+                    updateGender: dto.PreferredChildGender != null,
+                    updateMultiChild: updateMultiChild,
+                    acceptsMultipleChildren: dto.AcceptsMultipleChildren,
+                    maxChildrenPerBooking: dto.MaxChildrenPerBooking);
+            }
+        }
+
+        public string GetSitterAvailabilityStatus(int sitterId)
+        {
+            if (sitterId <= 0)
+                throw new ArgumentException("Sitter ID must be a positive integer.");
+
+            var sitter = _db.Babysitters.FirstOrDefault(s => s.Sitter_ID == sitterId && !s.IsDeleted);
+            if (sitter == null)
+                throw new KeyNotFoundException("Sitter not found.");
+
+            return SitterEligibilityHelper.IsSitterPaused(sitter.AvailabilityStatus)
+                ? SitterEligibilityHelper.StatusPaused
+                : SitterEligibilityHelper.StatusAvailable;
+        }
+
+        public string SetSitterAvailabilityStatus(int sitterId, bool paused)
+        {
+            if (sitterId <= 0)
+                throw new ArgumentException("Sitter ID must be a positive integer.");
+
+            var sitter = _db.Babysitters.FirstOrDefault(s => s.Sitter_ID == sitterId && !s.IsDeleted);
+            if (sitter == null)
+                throw new KeyNotFoundException("Sitter not found.");
+
+            string targetStatus = paused
+                ? SitterEligibilityHelper.StatusPaused
+                : SitterEligibilityHelper.StatusAvailable;
+
+            sitter.AvailabilityStatus = targetStatus;
+            _db.SaveChanges();
+            return targetStatus;
         }
 
         public void Dispose()

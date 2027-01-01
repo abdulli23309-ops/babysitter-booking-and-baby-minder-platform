@@ -24,5 +24,16 @@ namespace WebApplication2.DTOs
         // Geo-matching fields
         public double? Latitude { get; set; }
         public double? Longitude { get; set; }
+
+        // Workstream A: Optional babysitter age & gender eligibility preferences
+        public int? MinAge { get; set; }
+        public int? MaxAge { get; set; }
+        public string PreferredGender { get; set; }
+
+        // Multi-child capacity filter (optional; derived server-side when ChildIds is supplied)
+        public int? ChildCount { get; set; }
+
+        // Authenticated parent's selected child IDs (validated for ownership, age, gender, and capacity)
+        public List<int> ChildIds { get; set; }
     }
 }

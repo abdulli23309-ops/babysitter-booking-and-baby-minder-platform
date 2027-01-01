@@ -5,6 +5,7 @@ import CryDetector from '../cry/CryDetector';
 import DeviceFeedingPoc from './DeviceFeedingPoc';
 import DeviceFeedingTelemetry from '../../components/monitoring/DeviceFeedingTelemetry';
 import useDeviceFeeding from '../../hooks/useDeviceFeeding';
+import useDeviceTaskEvidence from '../../hooks/useDeviceTaskEvidence';
 import useDeviceFallback from '../../hooks/useDeviceFallback';
 import { deviceHeartbeat, deviceMedia, deviceSession, deviceStore, stopIndependentSession } from '../../services/independentMonitoringApi';
 import styles from './monitor-camera-screen.module.css';
@@ -71,6 +72,7 @@ export default function MonitorCameraScreen() {
    * hook order never changes, and it never touches MiroTalk: the recorder
    * performs its own independent getUserMedia exactly as Phase 2 proved. */
   const feeding = useDeviceFeeding({ credential });
+  useDeviceTaskEvidence({ credential });
 
   /* PHASE 5 - NURSERY FALLBACK PLAYBACK.
    * Drives the Stage 5 unacknowledged fallback playback on Phone 2 when parents

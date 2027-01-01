@@ -51,7 +51,7 @@ const Icons = {
 
 const UpdateProfile = () => {
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, updateSession } = useAuth();
   const sitterId = Number(user?.userId || localStorage.getItem('userId'));
 
   const fileInputRef = useRef(null);
@@ -66,6 +66,9 @@ const UpdateProfile = () => {
     dob: '',
     experienceYears: '',
     hourlyRate: '',
+    preferredChildMinAge: '',
+    preferredChildMaxAge: '',
+    preferredChildGender: 'Any',
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -82,6 +85,9 @@ const UpdateProfile = () => {
           dob: data.DOB ? data.DOB.slice(0, 10) : '',
           experienceYears: data.ExperienceYears != null ? String(data.ExperienceYears) : '',
           hourlyRate: data.HourlyRate != null ? String(data.HourlyRate) : '',
+          preferredChildMinAge: data.PreferredChildMinAgeYears != null ? String(data.PreferredChildMinAgeYears) : '',
+          preferredChildMaxAge: data.PreferredChildMaxAgeYears != null ? String(data.PreferredChildMaxAgeYears) : '',
+          preferredChildGender: data.PreferredChildGender || 'Any',
         });
         // Keep the RAW "Type/file.jpg" path — UserAvatar -> getAvatarUrl() prefixes it
         // exactly once. Prefixing here as well double-prefixed the URL and broke the image.
@@ -124,6 +130,12 @@ const UpdateProfile = () => {
     if (!form.dob) { setError('Date of birth is required.'); return; }
     if (!form.contactNo.trim()) { setError('Phone number is required.'); return; }
 
+    const minA = form.preferredChildMinAge !== '' ? Number(form.preferredChildMinAge) : null;
+    const maxA = form.preferredChildMaxAge !== '' ? Number(form.preferredChildMaxAge) : null;
+    if (minA !== null && (Number.isNaN(minA) || minA < 0)) { setError('Minimum child age must be 0 or greater.'); return; }
+    if (maxA !== null && (Number.isNaN(maxA) || maxA < 0)) { setError('Maximum child age must be 0 or greater.'); return; }
+    if (minA !== null && maxA !== null && maxA < minA) { setError('Maximum child age cannot be lower than minimum child age.'); return; }
+
     setSaving(true);
     try {
       // 1. If a new file was chosen, upload it first and use the returned path.
@@ -145,6 +157,11 @@ const UpdateProfile = () => {
         DOB: form.dob ? new Date(form.dob).toISOString() : null,
         ExperienceYears: form.experienceYears ? Number(form.experienceYears) : null,
         HourlyRate: form.hourlyRate ? Number(form.hourlyRate) : null,
+        PreferredChildMinAgeYears: minA,
+        PreferredChildMaxAgeYears: maxA,
+        ClearChildMinAge: minA === null,
+        ClearChildMaxAge: maxA === null,
+        PreferredChildGender: form.preferredChildGender || 'Any',
       };
       if (newPicturePath) payload.PictureAddress = newPicturePath;
 
@@ -154,6 +171,16 @@ const UpdateProfile = () => {
       });
 
       await API.updateSitterProfile(sitterId, payload);
+      if (user) {
+        const nextUser = { ...user, name: payload.FullName };
+        if (newPicturePath) {
+          nextUser.pictureAddress = newPicturePath;
+          nextUser.PictureAddress = newPicturePath;
+          nextUser.profilePicture = newPicturePath;
+          setProfileImage(newPicturePath);
+        }
+        updateSession({ user: nextUser });
+      }
       setSuccess('Profile updated.');
       setProfileFile(null); // consumed
       setTimeout(() => navigate('/my-profile'), 1500);
@@ -256,6 +283,34 @@ const UpdateProfile = () => {
           style={inputStyle}
         />
         <InputField label="CONTACT NO" type="tel" value={form.contactNo} onChange={(v) => handleChange('contactNo', v)} />
+
+        <SectionHeader icon="🧸" title="Child Care Preferences (Optional)" />
+        <InputField
+          label="MINIMUM CHILD AGE (YEARS)"
+          type="number"
+          min="0"
+          value={form.preferredChildMinAge}
+          onChange={(v) => handleChange('preferredChildMinAge', v)}
+          placeholder="Leave blank for no minimum"
+        />
+        <InputField
+          label="MAXIMUM CHILD AGE (YEARS)"
+          type="number"
+          min="0"
+          value={form.preferredChildMaxAge}
+          onChange={(v) => handleChange('preferredChildMaxAge', v)}
+          placeholder="Leave blank for no maximum"
+        />
+        <label style={labelStyle}>PREFERRED CHILD GENDER</label>
+        <select
+          value={form.preferredChildGender}
+          onChange={(e) => handleChange('preferredChildGender', e.target.value)}
+          style={inputStyle}
+        >
+          <option value="Any">Any (No preference)</option>
+          <option value="Male">Male (Boy)</option>
+          <option value="Female">Female (Girl)</option>
+        </select>
 
         {error && <p style={{ color: '#e74c3c', textAlign: 'center', margin: '10px 0' }}>{error}</p>}
         {success && <p style={{ color: '#27ae60', textAlign: 'center', margin: '10px 0' }}>{success}</p>}

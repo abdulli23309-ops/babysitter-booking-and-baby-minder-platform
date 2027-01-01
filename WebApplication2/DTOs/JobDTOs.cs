@@ -16,6 +16,15 @@ namespace WebApplication2.DTOs
         public string EmailAddress { get; set; }
         public string PhoneNumber { get; set; }
         public DateTime? DOB { get; set; }
+        public int? Age { get; set; }
+        public string Gender { get; set; }
+        public int? PreferredChildMinAgeYears { get; set; }
+        public int? PreferredChildMaxAgeYears { get; set; }
+        public string PreferredChildGender { get; set; }
+        public bool AcceptsMultipleChildren { get; set; }
+        public int? MaxChildrenPerBooking { get; set; }
+        public string AvailabilityStatus { get; set; }
+        public bool IsBlockedByParent { get; set; }
         public string City { get; set; }
         public string Message { get; set; }
         public double? DistanceKm { get; set; }
@@ -34,6 +43,31 @@ namespace WebApplication2.DTOs
         public int TotalRequestedDateCount { get; set; }
         public string AvailabilitySummary { get; set; }
         public List<DateSlotAvailabilityDto> AvailabilityBreakdown { get; set; } = new List<DateSlotAvailabilityDto>();
+    }
+
+    public class RecommendationQueryDto
+    {
+        public string City { get; set; }
+        public double? Latitude { get; set; }
+        public double? Longitude { get; set; }
+        public string StartDate { get; set; }
+        public string EndDate { get; set; }
+        public string StartTime { get; set; }
+        public string EndTime { get; set; }
+        public int? MinAge { get; set; }
+        public int? MaxAge { get; set; }
+        public string PreferredGender { get; set; }
+        public int? Limit { get; set; }
+    }
+
+    public class RecommendedSitterDto : SitterDTO
+    {
+        public int ReviewsCount { get; set; }
+        public double RecommendationScore { get; set; }
+        public bool IsFavorite { get; set; }
+        public int CompletedBookingsWithParent { get; set; }
+        public bool HasAvailability { get; set; }
+        public List<string> MatchReasons { get; set; } = new List<string>();
     }
 
     public class DateSlotAvailabilityDto
@@ -171,6 +205,26 @@ namespace WebApplication2.DTOs
         public DateTime? SeriesStartDate { get; set; }
         public DateTime? SeriesEndDate { get; set; }
         public string[] SeriesDays { get; set; }
+
+        // Workstream C: Booking time extensions (accepted minutes + effective end time)
+        public int ExtendedMinutes { get; set; }
+        public string EffectiveEndTime { get; set; }
+        public JobExtensionRequestDto PendingExtension { get; set; }
+        public JobExtensionRequestDto LatestExtension { get; set; }
+
+        // Workstream A (Phase 3): Babysitter task completions
+        public List<JobTaskCompletionDto> TaskCompletions { get; set; } = new List<JobTaskCompletionDto>();
+
+        // Phase 5C (D12): Deduplicated genuine cry incident counts scoped to this job
+        public int CryCount { get; set; }
+        public List<ChildCryCountDto> ChildCryCounts { get; set; } = new List<ChildCryCountDto>();
+    }
+
+    public class ChildCryCountDto
+    {
+        public int ChildId { get; set; }
+        public string ChildName { get; set; }
+        public int CryCount { get; set; }
     }
 
     public class SitterAssignedJobDto
@@ -238,6 +292,52 @@ namespace WebApplication2.DTOs
         public decimal SitterRating { get; set; }
         public List<ParentJobSlotTimeDto> SlotTimes { get; set; }
         public List<int?> SlotIds { get; set; }
+        public int ExtendedMinutes { get; set; }
+        public string EffectiveEndTime { get; set; }
+        public JobExtensionRequestDto PendingExtension { get; set; }
+        public int CryCount { get; set; }
+        public List<ChildCryCountDto> ChildCryCounts { get; set; } = new List<ChildCryCountDto>();
+    }
+
+    public class RequestJobExtensionDto
+    {
+        public int AdditionalMinutes { get; set; }
+    }
+
+    public class RejectJobExtensionDto
+    {
+        public string Reason { get; set; }
+    }
+
+    public class JobExtensionRequestDto
+    {
+        public int ExtensionId { get; set; }
+        public int JobId { get; set; }
+        public int RequestedByParentId { get; set; }
+        public int SitterId { get; set; }
+        public int AdditionalMinutes { get; set; }
+        public DateTime PreviousEndAt { get; set; }
+        public DateTime ProposedEndAt { get; set; }
+        public string Status { get; set; }
+        public DateTime CreatedAtUtc { get; set; }
+        public DateTime? RespondedAtUtc { get; set; }
+        public string RejectionReason { get; set; }
+    }
+
+    public class CompleteJobTaskDto
+    {
+        public int ChildId { get; set; }
+        public string TaskId { get; set; }
+    }
+
+    public class JobTaskCompletionDto
+    {
+        public int CompletionId { get; set; }
+        public int JobId { get; set; }
+        public int ChildId { get; set; }
+        public string TaskId { get; set; }
+        public int CompletedBySitterId { get; set; }
+        public DateTime CompletedAtUtc { get; set; }
     }
 
     public class JobStatusUpdateResultDto
@@ -291,6 +391,19 @@ namespace WebApplication2.DTOs
         public DateTime? SeriesStartDate { get; set; }
         public DateTime? SeriesEndDate { get; set; }
         public string[] SeriesDays { get; set; }
+
+        // Workstream C: Booking time extensions (accepted minutes + effective end time)
+        public int ExtendedMinutes { get; set; }
+        public string EffectiveEndTime { get; set; }
+        public JobExtensionRequestDto PendingExtension { get; set; }
+        public JobExtensionRequestDto LatestExtension { get; set; }
+
+        // Workstream A (Phase 3): Babysitter task completions
+        public List<JobTaskCompletionDto> TaskCompletions { get; set; } = new List<JobTaskCompletionDto>();
+
+        // Phase 5C (D12): Deduplicated genuine cry incident counts scoped to this job
+        public int CryCount { get; set; }
+        public List<ChildCryCountDto> ChildCryCounts { get; set; } = new List<ChildCryCountDto>();
     }
 
     /// <summary>

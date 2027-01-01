@@ -192,56 +192,63 @@ namespace WebApplication2.Controllers
                 // context, so no sitter notification can be produced by this
                 // path at all, and it is written only on FIRST insert, so a
                 // re-firing detector never produces an alert storm.
-                long id;
+                IndependentCryInsertRow result;
                 using (var tx = _db.Database.BeginTransaction(IsolationLevel.Serializable))
                 {
-                    id = _db.Database.SqlQuery<long>(
+                    result = _db.Database.SqlQuery<IndependentCryInsertRow>(
                         @"IF EXISTS (SELECT 1 FROM dbo.IndependentCryEvent WITH (UPDLOCK,HOLDLOCK)
                                       WHERE IndependentMonitoringSession_ID=@p0 AND ResolvedAtUtc IS NULL)
-                            SELECT TOP 1 IndependentCryEvent_ID FROM dbo.IndependentCryEvent WHERE IndependentMonitoringSession_ID=@p0 AND ResolvedAtUtc IS NULL;
+                            SELECT TOP 1 IndependentCryEvent_ID AS Id, 0 AS IsNew FROM dbo.IndependentCryEvent WHERE IndependentMonitoringSession_ID=@p0 AND ResolvedAtUtc IS NULL;
                           ELSE BEGIN
                             INSERT dbo.IndependentCryEvent(IndependentMonitoringSession_ID,Parent_ID,Child_ID,DetectedAtUtc) VALUES(@p0,@p1,@p2,@p3);
-                            -- Capture the incident identity BEFORE the notification
-                            -- insert: SCOPE_IDENTITY() otherwise returns the LAST
-                            -- identity generated in this scope, which would be the
-                            -- Notification row and silently report the wrong id.
                             DECLARE @incidentId BIGINT = CAST(SCOPE_IDENTITY() AS BIGINT);
-                            -- Only notify the Primary Parent on initial cry detection; CoParents and
-                            -- Emergency Guardians are notified sequentially by CryEscalationService
-                            -- only if prior stages time out without acknowledgement.
-                            DECLARE @primaryParentId INT = COALESCE(
-                                (SELECT TOP 1 fa.PrimaryParent_ID
-                                 FROM dbo.Child c
-                                 INNER JOIN dbo.FamilyAccount fa ON fa.IsDeleted = 0
-                                 WHERE c.Child_ID = @p2 AND c.IsDeleted = 0
-                                   AND (fa.PrimaryParent_ID = c.Parent_ID
-                                        OR EXISTS (SELECT 1 FROM dbo.FamilyMember fm WHERE fm.Family_ID = fa.Family_ID AND fm.Parent_ID = c.Parent_ID AND fm.Status = 'Approved' AND fm.IsDeleted = 0))),
-                                (SELECT TOP 1 c.Parent_ID FROM dbo.Child c WHERE c.Child_ID = @p2 AND c.IsDeleted = 0),
-                                @p1
-                            );
-                            INSERT dbo.Notification(UserID,UserRole,Message,IsRead,CreatedAt,Type,IsDeleted,Job_ID)
-                            VALUES (@primaryParentId,'Parent',@p4,0,GETDATE(),'CryAlertParent',0,NULL);
-                            SELECT @incidentId;
+                            SELECT @incidentId AS Id, 1 AS IsNew;
                           END",
-                        device.SessionId, device.ParentId, device.ChildId, now,
-                        "Cry detected by the monitoring device. Please check on your child.").Single();
+                        device.SessionId, device.ParentId, device.ChildId, now).Single();
                     tx.Commit();
                 }
 
-                // PHASE 15 REMEDIATION: Bridge independent nursery monitor cry detection to Family Cry Escalation
-                try
+                // Trigger Family Cry Escalation only on the FIRST insert of an open cry event.
+                // Report accurate escalation status instead of silently swallowing failures.
+                bool escalationTriggered = false;
+                string escalationStatus = result.IsNew == 0 ? "ReusedOpenIncident" : "NotStarted";
+                Guid? alertId = null;
+                string escalationError = null;
+
+                if (result.IsNew == 1)
                 {
-                    using (var escalationService = new WebApplication2.Services.Implementations.CryEscalationService(_db, ownsContext: false))
+                    try
                     {
-                        escalationService.TriggerCryEscalation(device.ChildId, null, Guid.NewGuid(), device.ParentId);
+                        var requestedAlertId = Guid.NewGuid();
+                        using (var escalationService = new WebApplication2.Services.Implementations.CryEscalationService(_db, ownsContext: false))
+                        {
+                            var escState = escalationService.TriggerCryEscalation(device.ChildId, null, requestedAlertId, device.ParentId);
+                            alertId = escState?.AlertId;
+                            escalationStatus = escState?.Status ?? "Unknown";
+                            escalationTriggered = escState != null && escState.AlertId == requestedAlertId;
+                            Trace.TraceInformation(
+                                "IndependentMonitoringController: Cry escalation child={0} incident={1} alert={2} status={3} triggered={4}",
+                                device.ChildId, result.Id, alertId, escalationStatus, escalationTriggered);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        escalationStatus = "Failed";
+                        escalationError = "Escalation could not be started.";
+                        Trace.TraceError("IndependentMonitoringController: Failed to trigger family cry escalation: {0}", ex);
                     }
                 }
-                catch (Exception ex)
-                {
-                    Trace.TraceError("IndependentMonitoringController: Failed to trigger family cry escalation: {0}", ex);
-                }
 
-                return Ok(new { incidentId = id, status = "Open" });
+                return Ok(new
+                {
+                    incidentId = result.Id,
+                    status = "Open",
+                    reused = result.IsNew == 0,
+                    escalationTriggered = escalationTriggered,
+                    escalationStatus = escalationStatus,
+                    alertId = alertId,
+                    escalationError = escalationError
+                });
             }
             catch (System.Data.SqlClient.SqlException ex) when (ex.Number == 2601 || ex.Number == 2627)
             {
@@ -714,9 +721,20 @@ namespace WebApplication2.Controllers
         {
             if (jobId <= 0 || childId <= 0) return BadRequest("A job and a child are required.");
 
-            var denial = MonitoringAccess.Check(
-                _db, ClaimsPrincipalHelper.GetUserId(), ClaimsPrincipalHelper.GetRole(), jobId, childId);
-            if (denial != MonitoringDenial.Allowed) return MonitoringContent(denial);
+            int callerId = ClaimsPrincipalHelper.GetUserId();
+            string callerRole = ClaimsPrincipalHelper.GetRole();
+            var job = _db.Jobs.FirstOrDefault(j => j.Job_ID == jobId && !j.IsDeleted);
+            if (job == null) return Content(HttpStatusCode.NotFound, "Booking not found.");
+
+            // History outlives the sitting (including Completed / Cancelled bookings) and
+            // does NOT require an active monitoring session. Enforce strict parent/co-parent
+            // or assigned-sitter ownership instead of MonitoringAccess.Check's InProgress gate.
+            bool isParent = string.Equals(callerRole, "Parent", StringComparison.OrdinalIgnoreCase)
+                && GuardianAccessHelper.ParentCanAccessJob(_db, callerId, job);
+            bool isSitter = string.Equals(callerRole, "Sitter", StringComparison.OrdinalIgnoreCase)
+                && job.AssignedSitter_ID == callerId;
+            if (!isParent && !isSitter)
+                return Content(HttpStatusCode.Forbidden, "You are not authorized to view feeding recordings for this booking.");
 
             using (var service = new FeedingRecordingService(_db, ownsContext: false))
             {
@@ -909,7 +927,55 @@ return Ok(new { failed = true });
                 device.ChildId).FirstOrDefault();
 
             if (pending == null)
+            {
+                // Phase 3 Workstream C: Check for manual parent-triggered soothing playback request
+                int hasManualTable = _db.Database.SqlQuery<int>(
+                    "SELECT CASE WHEN OBJECT_ID('dbo.ManualSoothingPlaybackRequest', 'U') IS NOT NULL THEN 1 ELSE 0 END").FirstOrDefault();
+                if (hasManualTable == 1)
+                {
+                    var manual = _db.Database.SqlQuery<ManualSoothingRow>(
+                        @"SELECT TOP 1 r.Request_ID AS RequestId, r.Child_ID AS ChildId, c.ChildName
+                          FROM dbo.ManualSoothingPlaybackRequest r
+                          JOIN dbo.Child c ON c.Child_ID = r.Child_ID AND c.IsDeleted = 0
+                          WHERE r.Child_ID = @p0 AND r.Status = 'Pending' AND r.IsDeleted = 0
+                            AND r.CreatedAtUtc >= DATEADD(minute, -10, SYSUTCDATETIME())
+                          ORDER BY r.Request_ID DESC",
+                        device.ChildId).FirstOrDefault();
+                    if (manual != null)
+                    {
+                        int claimed = _db.Database.ExecuteSqlCommand(
+                            "UPDATE dbo.ManualSoothingPlaybackRequest SET Status = 'Claimed', ClaimedAtUtc = SYSUTCDATETIME() WHERE Request_ID = @p0 AND Status = 'Pending' AND IsDeleted = 0",
+                            manual.RequestId);
+                        if (claimed > 0)
+                        {
+                            var manualMedia = _db.Database.SqlQuery<ChildSoothingMediaSummaryRow>(
+                                @"SELECT TOP 1 SoothingMedia_ID, FileName, ContentType, FileSize, StoragePath, DurationSeconds
+                                  FROM dbo.ChildSoothingMedia
+                                  WHERE Child_ID = @p0 AND IsActive = 1 AND IsDeleted = 0
+                                  ORDER BY SoothingMedia_ID DESC",
+                                device.ChildId).FirstOrDefault();
+                            bool manualAvailable = manualMedia != null && !string.IsNullOrWhiteSpace(manualMedia.StoragePath) && File.Exists(manualMedia.StoragePath);
+                            return Ok(new
+                            {
+                                hasPending = true,
+                                isManualTrigger = true,
+                                manualRequestId = manual.RequestId,
+                                childId = manual.ChildId,
+                                childName = manual.ChildName,
+                                mediaAvailable = manualAvailable,
+                                streamUrl = manualAvailable
+                                    ? $"/api/independent-monitoring/device/fallback/stream?manualRequestId={manual.RequestId}"
+                                    : (string)null,
+                                contentType = manualMedia?.ContentType,
+                                fileName = manualMedia?.FileName,
+                                durationSeconds = manualMedia?.DurationSeconds,
+                                message = manualAvailable ? null : $"No soothing recording is configured for {manual.ChildName}."
+                            });
+                        }
+                    }
+                }
                 return Ok(new { hasPending = false });
+            }
 
             // ATOMIC SERVER-SIDE CLAIM ACQUISITION
             // Guarantees only one monitoring device session holds the active playback claim at a time.
@@ -974,7 +1040,7 @@ return Ok(new { failed = true });
         /// Securely streams the parent's comforting audio/video file to the authorized Phone 2 device.
         /// </summary>
         [HttpGet, Route("device/fallback/stream")]
-        public HttpResponseMessage StreamFallbackMedia([FromUri] Guid alertId)
+        public HttpResponseMessage StreamFallbackMedia([FromUri] Guid? alertId = null, [FromUri] int? manualRequestId = null)
         {
             if (Request.Headers.Authorization != null)
                 return new HttpResponseMessage(HttpStatusCode.Forbidden);
@@ -983,14 +1049,26 @@ return Ok(new { failed = true });
             if (device == null)
                 return new HttpResponseMessage(HttpStatusCode.Unauthorized);
 
-            if (alertId == Guid.Empty)
-                return new HttpResponseMessage(HttpStatusCode.BadRequest);
-
-                        int escalationId;
-            using (var escalationService = new CryEscalationService(_db, ownsContext: false))
+            if (manualRequestId.HasValue && manualRequestId.Value > 0)
             {
-                if (!escalationService.ValidateFallbackPlaybackClaim(alertId, device.ChildId, device.DeviceSessionId, out escalationId))
+                int validManual = _db.Database.SqlQuery<int>(
+                    @"SELECT COUNT(1) FROM dbo.ManualSoothingPlaybackRequest
+                      WHERE Request_ID = @p0 AND Child_ID = @p1 AND Status IN ('Claimed','Playing') AND IsDeleted = 0",
+                    manualRequestId.Value, device.ChildId).FirstOrDefault();
+                if (validManual == 0)
                     return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+            else
+            {
+                if (!alertId.HasValue || alertId.Value == Guid.Empty)
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest);
+
+                int escalationId;
+                using (var escalationService = new CryEscalationService(_db, ownsContext: false))
+                {
+                    if (!escalationService.ValidateFallbackPlaybackClaim(alertId.Value, device.ChildId, device.DeviceSessionId, out escalationId))
+                        return new HttpResponseMessage(HttpStatusCode.NotFound);
+                }
             }
 
 
@@ -1036,12 +1114,34 @@ return Ok(new { failed = true });
             var device = AuthorizeDevice();
             if (device == null) return Unauthorized();
 
-            if (request == null || request.AlertId == Guid.Empty)
-                return BadRequest("Alert ID is required.");
+            if (request == null)
+                return BadRequest("Request payload is required.");
 
             string status = request.Status?.Trim();
             if (string.IsNullOrWhiteSpace(status))
                 return BadRequest("Status is required ('Started', 'Completed', or 'Failed').");
+
+            if (request.ManualRequestId.HasValue && request.ManualRequestId.Value > 0)
+            {
+                string nextStatus = string.Equals(status, "Started", StringComparison.OrdinalIgnoreCase)
+                    ? "Playing"
+                    : string.Equals(status, "Completed", StringComparison.OrdinalIgnoreCase)
+                        ? "Completed"
+                        : "Failed";
+                int updated = _db.Database.ExecuteSqlCommand(
+                    @"UPDATE dbo.ManualSoothingPlaybackRequest
+                      SET Status = @p0,
+                          CompletedAtUtc = CASE WHEN @p0 IN ('Completed','Failed') THEN SYSUTCDATETIME() ELSE CompletedAtUtc END,
+                          FailureReason = @p1
+                      WHERE Request_ID = @p2 AND Child_ID = @p3 AND IsDeleted = 0",
+                    nextStatus, (object)request.Reason ?? DBNull.Value, request.ManualRequestId.Value, device.ChildId);
+                if (updated == 0)
+                    return NotFound();
+                return Ok(new { success = true, manualRequestId = request.ManualRequestId.Value, status = nextStatus });
+            }
+
+            if (request.AlertId == Guid.Empty)
+                return BadRequest("Alert ID is required.");
 
             string actionTaken;
             bool requiresExistingClaim = true;
@@ -1202,7 +1302,9 @@ return Ok(new { failed = true });
         public class PendingFallbackRow { public int Escalation_ID { get; set; } public Guid Alert_ID { get; set; } public int Child_ID { get; set; } public string ChildName { get; set; } public DateTime? FallbackActivatedAtUtc { get; set; } public string Status { get; set; } }
         public class ChildSoothingMediaSummaryRow { public int SoothingMedia_ID { get; set; } public string FileName { get; set; } public string ContentType { get; set; } public long FileSize { get; set; } public string StoragePath { get; set; } public int? DurationSeconds { get; set; } }
         public class EscalationHistoryTargetRow { public int Escalation_ID { get; set; } public int Family_ID { get; set; } public int Child_ID { get; set; } }
-        public class FallbackPlaybackStatusRequest { public Guid AlertId { get; set; } public string Status { get; set; } public string Reason { get; set; } }
+        public class FallbackPlaybackStatusRequest { public Guid AlertId { get; set; } public int? ManualRequestId { get; set; } public string Status { get; set; } public string Reason { get; set; } }
+        public class ManualSoothingRow { public int RequestId { get; set; } public int ChildId { get; set; } public string ChildName { get; set; } }
+        public class IndependentCryInsertRow { public long Id { get; set; } public int IsNew { get; set; } }
     }
 }
 

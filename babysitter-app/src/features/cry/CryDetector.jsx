@@ -273,9 +273,6 @@ export default function CryDetector({ independent = false, embedded = false }) {
       // The response's Reused flag tells us the incident was already open, which
       // is what stops a continuously-firing YAMNet model creating an alert storm.
       const data = await API.reportCry(monitorScope.JobId, monitorScope.ChildId);
-      if (monitorScope?.ChildId) {
-        API.triggerCryEscalation(monitorScope.ChildId, monitorScope.JobId, data?.IncidentId).catch(() => {});
-      }
 
       stopListening();
 

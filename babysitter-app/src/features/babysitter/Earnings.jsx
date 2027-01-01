@@ -49,10 +49,17 @@ export default function Earnings() {
     if (!userId) return;
 
     try {
-      const [earnings, jobs] = await Promise.all([
+      const [earnings, jobs, txList] = await Promise.all([
         apiGet(`/babysitter/earnings/${userId}`),
         apiGet(`/jobs/sitter/${userId}`),
+        apiGet(`/babysitter/earnings/${userId}/transactions`).catch(() => []),
       ]);
+
+      const txByJobId = {};
+      (Array.isArray(txList) ? txList : []).forEach((tx) => {
+        const jid = tx.JobId ?? tx.Job_ID;
+        if (jid && !txByJobId[jid]) txByJobId[jid] = tx;
+      });
 
       setBalance(Number(earnings?.totalEarnings ?? 0));
       setCompletedJobs(Number(earnings?.completedJobs ?? 0));
@@ -63,14 +70,19 @@ export default function Earnings() {
       );
 
       setPayments(
-        sortByDateDesc(completed).map((j) => ({
-          id: j.Job_ID ?? j.jobId,
-          name: j.ParentName || 'Parent',
-          date: formatPaymentDate(j.JobDate),
-          amount: Number(j.Payment ?? 0),
-          avatar: j.ParentPic ?? null,
-          status: 'PAID',
-        }))
+        sortByDateDesc(completed).map((j) => {
+          const jid = j.Job_ID ?? j.jobId;
+          const tx = txByJobId[jid];
+          return {
+            id: jid,
+            name: j.ParentName || 'Parent',
+            date: formatPaymentDate(j.JobDate),
+            amount: Number(tx?.Amount ?? j.Payment ?? 0),
+            avatar: j.ParentPic ?? null,
+            status: tx ? `SIMULATED PAID` : 'COMPLETED',
+            referenceCode: tx?.ReferenceCode ?? null,
+          };
+        })
       );
       setPage(1);
     } catch (err) {
@@ -175,7 +187,7 @@ export default function Earnings() {
           {/* Recent Payments Section — real completed jobs, newest first */}
           <section className={styles.historySection} aria-label="Recent Payments">
             <div className={styles.sectionHeader}>
-              <h3 className={styles.sectionTitle}>Recent Payments</h3>
+              <h3 className={styles.sectionTitle}>Simulated Earnings Ledger</h3>
             </div>
 
             {payments.length === 0 ? (
@@ -206,7 +218,10 @@ export default function Earnings() {
                         />
                         <div>
                           <h4 className={styles.parentName}>{p.name}</h4>
-                          <p className={styles.paymentDate}>{p.date}</p>
+                          <p className={styles.paymentDate}>
+                            {p.date}
+                            {p.referenceCode ? ` • ${p.referenceCode}` : ''}
+                          </p>
                         </div>
                       </div>
                       <div className={styles.paymentRight}>

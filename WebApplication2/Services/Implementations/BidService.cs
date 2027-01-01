@@ -51,6 +51,10 @@ namespace WebApplication2.Services.Implementations
 
             if (job.Status != JobStatus.Open.ToDisplayString())
                 throw new InvalidOperationException("Job is not open for bidding.");
+            if (job.Parent_ID.HasValue && ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, job.Parent_ID.Value, currentUserId))
+                throw new InvalidOperationException("You cannot place a bid on a job from a parent who has blocked you.");
+
+            ChildEligibilityHelper.ValidateChildrenForSitter(_db, currentUserId, ChildEligibilityHelper.GetJobChildIds(_db, job), job.JobDate);
 
             bool alreadyHasActiveBid = _db.Bids.Any(b =>
                 b.Job_ID == dto.JobId &&
@@ -132,7 +136,7 @@ namespace WebApplication2.Services.Implementations
                     if (job == null)
                         throw new KeyNotFoundException("Associated job not found.");
 
-                    if (job.Parent_ID != currentUserId)
+                    if (!GuardianAccessHelper.ParentCanAccessJob(_db, currentUserId, job))
                         throw new UnauthorizedAccessException("Access denied: you may only accept bids for your own jobs.");
 
                     if (bid.BidStatus != BidStatus.Pending.ToDisplayString())
@@ -147,7 +151,13 @@ namespace WebApplication2.Services.Implementations
                         .Select(js => js.Slot_ID.Value)
                         .ToList();
 
-                    helper.ValidateJobAvailability(sitterId, job.JobDate, slotIds, job.City);
+                    if (ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, currentUserId, sitterId)
+                        || (job.Parent_ID.HasValue && ParentSitterPreferenceHelper.IsSitterBlockedByParent(_db, job.Parent_ID.Value, sitterId)))
+                        throw new InvalidOperationException("Cannot accept a bid from a blocked babysitter.");
+
+                    ChildEligibilityHelper.ValidateChildrenForSitter(_db, sitterId, ChildEligibilityHelper.GetJobChildIds(_db, job), job.JobDate);
+
+                    helper.ValidateJobAvailability(sitterId, job.JobDate, slotIds, job.City, geoSourceJobId: job.Job_ID);
 
                     // Check series-wide conflicts
                     if (job.JobSeries_ID.HasValue)
@@ -207,7 +217,7 @@ namespace WebApplication2.Services.Implementations
             if (job == null)
                 throw new KeyNotFoundException("Associated job not found.");
 
-            if (job.Parent_ID != currentUserId)
+            if (!GuardianAccessHelper.ParentCanAccessJob(_db, currentUserId, job))
                 throw new UnauthorizedAccessException("Access denied: you may only reject bids for your own jobs.");
 
             if (bid.BidStatus != BidStatus.Pending.ToDisplayString())
@@ -266,7 +276,7 @@ namespace WebApplication2.Services.Implementations
             if (job == null)
                 throw new KeyNotFoundException("Job not found.");
 
-            if (currentRole == UserRole.Parent.ToDisplayString() && job.Parent_ID != currentUserId)
+            if (currentRole == UserRole.Parent.ToDisplayString() && !GuardianAccessHelper.ParentCanAccessJob(_db, currentUserId, job))
                 throw new UnauthorizedAccessException("Access denied: you may only view bids for your own jobs.");
 
             var query = _db.Bids.Where(b => b.Job_ID == jobId && !b.IsDeleted);
@@ -320,11 +330,12 @@ namespace WebApplication2.Services.Implementations
             string sitterRole = UserRole.Sitter.ToDisplayString();
             string deactivatedName = "Deactivated Sitter";
 
+            var accessibleJobIds = GuardianAccessHelper.GetAccessibleJobIds(_db, parentId);
             var rawList = _db.Bids
                 .Where(b => !b.IsDeleted
                          && b.Job != null
                          && !b.Job.IsDeleted
-                         && b.Job.Parent_ID == parentId)
+                         && (b.Job.Parent_ID == parentId || (b.Job_ID.HasValue && accessibleJobIds.Contains(b.Job_ID.Value))))
                 .OrderByDescending(b => b.BidDate)
                 .Select(b => new
                 {

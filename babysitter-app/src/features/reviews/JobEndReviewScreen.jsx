@@ -38,6 +38,7 @@ export default function JobEndReviewScreen() {
   const { job: stateJob, elapsedSeconds: stateElapsed, sitterId: passedSitterId } = location.state || {};
   const { jobId: urlJobId } = useParams();
   const [fetchedJob, setFetchedJob] = useState(null);
+  const [crySummary, setCrySummary] = useState(null);
 
   // Role branching. The app stores lowercase role strings ('parent' |
   // 'babysitter' — see sessionStorage.ROLES), so both spellings are accepted.
@@ -65,6 +66,36 @@ export default function JobEndReviewScreen() {
   }, [urlJobId, stateJob, isSitter]);
 
   const job = stateJob ?? fetchedJob;
+
+  // Phase 5C (D12): Fetch authoritative job cry-incident summary for parent rating guidance
+  useEffect(() => {
+    const jid = job?.Job_ID ?? job?.jobId ?? urlJobId;
+    if (isSitter || !jid) return undefined;
+    if (job?.CryCount !== undefined) {
+      queueMicrotask(() => {
+        setCrySummary({
+          CryCount: Number(job.CryCount) || 0,
+          ChildCryCounts: Array.isArray(job.ChildCryCounts) ? job.ChildCryCounts : [],
+        });
+      });
+      return undefined;
+    }
+    let mounted = true;
+    (async () => {
+      try {
+        const details = await apiGet(`/jobs/jobdetails/${jid}`);
+        if (mounted && details) {
+          setCrySummary({
+            CryCount: Number(details.CryCount ?? details.cryCount ?? 0),
+            ChildCryCounts: Array.isArray(details.ChildCryCounts) ? details.ChildCryCounts : [],
+          });
+        }
+      } catch {
+        // non-blocking
+      }
+    })();
+    return () => { mounted = false; };
+  }, [isSitter, job?.Job_ID, job?.jobId, job?.CryCount, job?.ChildCryCounts, urlJobId]);
 
   // Phase 8c: for a series, reviews open only once EVERY day is done. Load the
   // sibling list so the screen can tell the user why the form is closed instead
@@ -336,6 +367,40 @@ export default function JobEndReviewScreen() {
         <>
         {/* Rating */}
         <div className={styles.reviewSection}>
+          {!isSitter && (() => {
+            const count = Number(crySummary?.CryCount ?? job?.CryCount ?? 0);
+            const perChild = Array.isArray(crySummary?.ChildCryCounts ?? job?.ChildCryCounts)
+              ? (crySummary?.ChildCryCounts ?? job?.ChildCryCounts)
+              : [];
+            return (
+              <div
+                data-testid="review-cry-summary"
+                style={{
+                  marginBottom: 14,
+                  padding: '12px 14px',
+                  borderRadius: 12,
+                  background: count > 0 ? '#fef2f2' : '#f0fdf4',
+                  border: count > 0 ? '1px solid #fecaca' : '1px solid #bbf7d0',
+                  color: count > 0 ? '#991b1b' : '#166534',
+                  fontSize: 13,
+                }}
+              >
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                  {count > 0
+                    ? `🔔 ${count} genuine cry incident${count === 1 ? '' : 's'} recorded during this session`
+                    : '✓ No cry incidents recorded during this session (0 alerts)'}
+                </div>
+                {perChild.length > 1 && (
+                  <div style={{ fontSize: 12, marginBottom: 4 }}>
+                    {perChild.map((c) => `${c.ChildName}: ${c.CryCount}`).join(' · ')}
+                  </div>
+                )}
+                <div style={{ fontSize: 12, opacity: 0.9 }}>
+                  Use the recorded cry alerts above to help rate how well the babysitter cared for your child.
+                </div>
+              </div>
+            );
+          })()}
           <h3 className={styles.reviewHeading}>
             {isSitter
               ? 'How was the parent and children?'

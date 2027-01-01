@@ -7,7 +7,7 @@
   max-width: var(--shell-max-width, 480px);
   margin: 0 auto;
   padding: var(--space-4) var(--space-4) calc(84px + var(--space-5));
-  background: linear-gradient(175deg, var(--color-danger-tint) 0%, var(--badge-purple-bg) 35%, var(--color-info-tint) 70%, var(--color-surface-muted) 100%);
+  background: transparent;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);

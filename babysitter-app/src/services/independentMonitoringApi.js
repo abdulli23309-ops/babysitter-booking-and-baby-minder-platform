@@ -176,11 +176,14 @@ export const deviceReportCry = () => deviceRequest('/device/cry', { method: 'POS
 export const deviceGetPendingFallback = () => deviceRequest('/device/fallback/pending');
 
 /** Reports playback lifecycle status ('Started', 'Completed', 'Failed'). */
-export const deviceReportFallbackStatus = ({ alertId, status, reason }) =>
-  deviceRequest('/device/fallback/status', { method: 'POST', body: { alertId, status, reason } });
+export const deviceReportFallbackStatus = ({ alertId, manualRequestId, status, reason }) =>
+  deviceRequest('/device/fallback/status', { method: 'POST', body: { alertId, manualRequestId, status, reason } });
 
 /** Generates the device streaming URL for fallback comforting media. Credential is never placed in the URL query string. */
-export function getDeviceFallbackStreamUrl(alertId) {
+export function getDeviceFallbackStreamUrl(alertId, manualRequestId = null) {
+  if (manualRequestId) {
+    return `${API_ROOT}${BASE}/device/fallback/stream?manualRequestId=${encodeURIComponent(manualRequestId)}`;
+  }
   return `${API_ROOT}${BASE}/device/fallback/stream?alertId=${encodeURIComponent(alertId)}`;
 }
 
@@ -188,12 +191,12 @@ export function getDeviceFallbackStreamUrl(alertId) {
  * Retrieves fallback media using an authenticated HTTP GET with the X-Monitor-Device header.
  * Converts response to a Blob for object URL playback. No credential is ever passed in URL parameters.
  */
-export async function deviceFetchFallbackMediaBlob(alertId) {
+export async function deviceFetchFallbackMediaBlob(alertId, manualRequestId = null) {
   const credential = deviceStore.getCredential();
   if (!credential) {
     throw new Error('No device credential available for authenticated media fetch.');
   }
-  const url = getDeviceFallbackStreamUrl(alertId);
+  const url = getDeviceFallbackStreamUrl(alertId, manualRequestId);
   const response = await fetch(url, {
     method: 'GET',
     headers: {

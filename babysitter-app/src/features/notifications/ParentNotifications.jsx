@@ -59,7 +59,7 @@ export default function ParentNotifications() {
             const title = n.Title ?? n.title ?? 'Platform Alert';
             const rawBody = n.Message ?? n.message ?? n.text ?? '';
             // F-05 defense-in-depth: strip any legacy correlation tag so user-facing text is clean
-            const body = String(rawBody).replace(/\s*\[Alert:[a-fA-F0-9\-]+\]/gi, '').trim();
+            const body = String(rawBody).replace(/\s*\[Alert:[a-fA-F0-9-]+\]/gi, '').trim();
             const time = n.CreatedAt
               ? new Date(n.CreatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
               : 'Recent';
